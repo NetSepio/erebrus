@@ -14,6 +14,7 @@ import (
 
 	"github.com/NetSepio/erebrus/internal/api"
 	"github.com/NetSepio/erebrus/internal/config"
+	"github.com/NetSepio/erebrus/internal/pq"
 	"github.com/NetSepio/erebrus/internal/stealth"
 	"github.com/NetSepio/erebrus/internal/store"
 	"github.com/NetSepio/erebrus/internal/telemetry"
@@ -31,12 +32,23 @@ type Service struct {
 	metrics   *telemetry.Metrics
 	startedAt time.Time
 	apiStatus func(string)
+
+	// pqKeys opens sealed PSKs; nil means this node does not accept them.
+	pqKeys *pq.Keyring
+	nodeID string
 }
 
 // New constructs the node service. stealthMgr may be nil when the stealth
 // carriers are not in use.
 func New(cfg *config.Config, st *store.Store, wgm *wg.Manager, stealthMgr *stealth.Manager, m *telemetry.Metrics) *Service {
 	return &Service{cfg: cfg, st: st, wg: wgm, stealth: stealthMgr, metrics: m, startedAt: time.Now()}
+}
+
+// SetPQ enables sealed PSK intake. nodeID is this node's peer ID, which a
+// sealed PSK must name.
+func (s *Service) SetPQ(keys *pq.Keyring, nodeID string) {
+	s.pqKeys = keys
+	s.nodeID = nodeID
 }
 
 // SetAPIStatusHook mirrors drain/online state to the HTTP /api/v2/status field.
@@ -107,6 +119,10 @@ func (s *Service) UpsertPeer(ctx context.Context, id string, req api.PeerRequest
 	if err := validatePeerInput(id, req); err != nil {
 		return nil, err
 	}
+	psk, sealed, err := s.peerPSK(req)
+	if err != nil {
+		return nil, err
+	}
 	gen := store.GeneratedCreds{
 		ProxyUUID:     uuid.NewString(),
 		ProxyPassword: randomToken(24),
@@ -116,7 +132,8 @@ func (s *Service) UpsertPeer(ctx context.Context, id string, req api.PeerRequest
 		Name:           req.Name,
 		Wallet:         req.Wallet,
 		WGPublicKey:    req.WGPublicKey,
-		WGPresharedKey: req.WGPresharedKey,
+		WGPresharedKey: psk,
+		PSKSealed:      sealed,
 		Enabled:        true,
 		ExpiresAt:      req.ExpiresAt,
 	}
@@ -132,6 +149,27 @@ func (s *Service) UpsertPeer(ctx context.Context, id string, req api.PeerRequest
 		s.updatePeerGauge(ctx)
 	}
 	return s.buildBundle(peer)
+}
+
+// peerPSK returns the PSK to install and whether it arrived sealed. A sealed
+// PSK is opened here and checked against this request, this node and its
+// expiry; the error says why without containing key material.
+func (s *Service) peerPSK(req api.PeerRequest) (string, bool, error) {
+	if req.WGPSKSealed == "" {
+		return req.WGPresharedKey, false, nil
+	}
+	if s.pqKeys == nil || s.nodeID == "" {
+		return "", false, fmt.Errorf("sealed PSK: this node has no PQ identity")
+	}
+	psk, err := s.pqKeys.OpenPSK(req.WGPSKSealed, pq.Binding{
+		ClientWGPublicKey: strings.TrimSpace(req.WGPublicKey),
+		NodeWGPublicKey:   s.wg.ServerPublicKey(),
+		NodeID:            s.nodeID,
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("sealed PSK: %w", err)
+	}
+	return psk, true, nil
 }
 
 // DeletePeer removes a peer and re-syncs WireGuard. Idempotent.
@@ -188,10 +226,16 @@ func validatePeerInput(id string, req api.PeerRequest) error {
 	if _, err := wgtypes.ParseKey(strings.TrimSpace(req.WGPublicKey)); err != nil {
 		return fmt.Errorf("invalid WireGuard public key: %w", err)
 	}
+	if req.WGPresharedKey != "" && req.WGPSKSealed != "" {
+		return fmt.Errorf("wg_preshared_key and wg_psk_sealed are mutually exclusive")
+	}
 	if req.WGPresharedKey != "" {
 		if _, err := wgtypes.ParseKey(strings.TrimSpace(req.WGPresharedKey)); err != nil {
 			return fmt.Errorf("invalid WireGuard preshared key: %w", err)
 		}
+	}
+	if len(req.WGPSKSealed) > pq.MaxSealedLen {
+		return pq.ErrSealedSize
 	}
 	if req.ExpiresAt > 0 && req.ExpiresAt <= time.Now().Unix() {
 		return fmt.Errorf("peer expiration must be in the future")
@@ -200,6 +244,15 @@ func validatePeerInput(id string, req api.PeerRequest) error {
 }
 
 func (s *Service) buildBundle(p *store.Peer) (*api.CredentialBundle, error) {
+	// A sealed PSK is never echoed: the client generated it and already holds
+	// it. Render every client-facing artefact from a copy without it.
+	pskMode := ""
+	if p.PSKSealed {
+		redacted := *p
+		redacted.WGPresharedKey = ""
+		p = &redacted
+		pskMode = api.PSKModeSealed
+	}
 	conf, err := s.wg.ClientConfig(p)
 	if err != nil {
 		return nil, err
@@ -216,6 +269,7 @@ func (s *Service) buildBundle(p *store.Peer) (*api.CredentialBundle, error) {
 			Endpoint:        s.wg.Endpoint(),
 			Address:         s.wg.ClientAddresses(p),
 			DNS:             s.cfg.WGDNS,
+			PSKMode:         pskMode,
 		},
 	}
 	// Stealth carriers (when enabled): the same WireGuard tunnel, wrapped in a

@@ -81,3 +81,73 @@ The gateway uses exact capacity for admission control. Public discovery must
 project only eligibility and a coarse `available | low | full` capacity state.
 Neither message may contain the Kubo RPC URL, credentials, private keys, or
 private organization data.
+
+## Post-quantum PSK delivery — additive fields (v2.0+)
+
+A node can accept a WireGuard preshared key that the client sealed to the
+node's age hybrid recipient (ML-KEM-768 + X25519). The gateway relays the sealed
+blob and cannot read it. All fields are optional: older nodes omit them and
+behave as before. Keys, signatures and sealed blobs are standard base64 with
+padding unless stated; WireGuard keys use the WireGuard config encoding.
+
+### `hello.capabilities.pq` (node → gateway)
+
+```json
+{
+  "capabilities": {
+    "access_mode": "public",
+    "pq": {
+      "v": 1,
+      "psk_recipient": "age1pq1...",
+      "psk_recipient_sig": "<base64 Ed25519 signature>",
+      "api_tls_spki_sha256": "<64 lowercase hex characters>"
+    }
+  }
+}
+```
+
+- `v` is `1`.
+- `psk_recipient` is an age hybrid recipient (`age1pq1` prefix).
+- `psk_recipient_sig` is a plain Ed25519 signature by the node's libp2p
+  identity key (the key embedded in `node_id`) over the UTF-8 bytes of
+  `"erebrus-pq-v1\n" + node_id + "\n" + endpoints.wireguard.public_key + "\n" + psk_recipient`.
+- A node is **PQ-capable** when `psk_recipient` is present and
+  `psk_recipient_sig` verifies. The gateway verifies it on every `hello`; on
+  failure it drops both recipient fields, keeps `api_tls_spki_sha256`, and logs
+  the failure. Clients verify the signature again themselves.
+- `api_tls_spki_sha256` is the SHA-256 of the node API certificate's
+  SubjectPublicKeyInfo. It is independent of the recipient fields and may be
+  sent alone.
+- Each `hello` replaces the stored object, so a node rotates its recipient or
+  certificate by sending a fresh `hello` on the open connection. The gateway
+  serves the stored object unchanged in the node records clients fetch.
+
+When `api_tls_spki_sha256` is present, the gateway calls the node API over
+HTTPS (an `http://` registration URL is upgraded to `https://` on the same
+host and port) and accepts the connection only when the leaf certificate's
+SPKI hash matches. It does not verify a CA chain and never follows a redirect
+from the node API. When the field is absent, the gateway keeps plain HTTP.
+
+### `heartbeat.load.wg_peers_pq` (node → gateway)
+
+```json
+{ "load": { "wg_peers_registered": 42, "wg_peers_connected": 17, "wg_peers_pq": 9 } }
+```
+
+- Count of enabled peers whose PSK was delivered sealed. Omitted by older
+  nodes; the gateway treats absence as unknown, not zero.
+
+### Node REST: sealed PSK in `PUT /api/v2/peers/{id}`
+
+Not a WebSocket message, recorded here because the gateway relays it:
+
+- Request: optional `wg_psk_sealed`, an age v1 binary file encrypted to
+  `psk_recipient` only, base64. Mutually exclusive with `wg_preshared_key`.
+  The plaintext is exactly
+  `{"v":1,"psk":"<base64 32 bytes>","client_wg_public_key":"...","node_wg_public_key":"...","node_id":"...","exp":<unix seconds>}`.
+  The node accepts an `exp` in the future and at most 10 minutes ahead.
+- Response: for a sealed peer the bundle never contains the PSK and carries
+  `wireguard.psk_mode: "sealed"`. The field is absent for other peers.
+- The gateway forwards `wg_psk_sealed` (at most 4 KiB) unchanged and only to a
+  PQ-capable node; otherwise it answers `PQ_UNAVAILABLE`. It never logs, stores
+  or caches the value.

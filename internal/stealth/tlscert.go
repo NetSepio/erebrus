@@ -50,6 +50,13 @@ func loadOrCreateCert(ctx context.Context, st SettingsStore, sni string) (certPE
 }
 
 func generateSelfSigned(sni string) (certPEM, keyPEM string, err error) {
+	return GenerateSelfSigned(sni, sni)
+}
+
+// GenerateSelfSigned returns a new P-256 self-signed server certificate and
+// its PKCS#8 key, both PEM, valid for ten years. The Hysteria2 carrier and the
+// node API each keep their own; callers that pin it ignore the names.
+func GenerateSelfSigned(commonName string, dnsNames ...string) (certPEM, keyPEM string, err error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return "", "", err
@@ -60,8 +67,8 @@ func generateSelfSigned(sni string) (certPEM, keyPEM string, err error) {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: sni},
-		DNSNames:              []string{sni},
+		Subject:               pkix.Name{CommonName: commonName},
+		DNSNames:              dnsNames,
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(10 * 365 * 24 * time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,

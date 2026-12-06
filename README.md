@@ -47,7 +47,7 @@ make test
 
 ## Dashboard
 
-Every node serves a local dashboard at `http://<node>:9080/` — intro, live stats (connected users, bandwidth, throughput, uptime), and the API reference. It reads only public, coarse aggregates (`/api/v2/status`, `/api/v2/stats`).
+Every node serves a local dashboard at `https://<node>:9080/` (TLS 1.3 with a self-signed certificate, so the browser asks you to accept it; plain HTTP is answered only on loopback) — intro, live stats (connected users, bandwidth, throughput, uptime), and the API reference. It reads only public, coarse aggregates (`/api/v2/status`, `/api/v2/stats`).
 
 ## Docs
 
@@ -58,7 +58,6 @@ Every node serves a local dashboard at `http://<node>:9080/` — intro, live sta
 * [internal-env.md](internal-env.md) — internal environment reference for developers and installers.
 * [ws-protocol.md](ws-protocol.md) — node ↔ gateway WebSocket communication. The frozen v2.0 contract is maintained in the gateway repository; this copy is behind it.
 * [security-audit.md](security-audit.md) — data-capture inventory, threat model, and operator hardening.
-* [docs/ZTA_PLAN.md](docs/ZTA_PLAN.md) — zero-trust work order for the node runtime.
 * [docs/node-api.openapi.yaml](docs/node-api.openapi.yaml) — the `/api/v2` REST contract.
 
 The REST surface lives under `/api/v2` (status, stats, peers CRUD, credentials, and gateway-private Drop operations); node status is public at `GET /api/v2/status`.

@@ -14,8 +14,12 @@ info:
 
     FROZEN (v2.0): additive changes only. See ../../../erebrus-gateway/docs/v2/ws-protocol.md
     for the WebSocket control plane.
+
+    Transport: TLS 1.3 for every non-loopback caller (self-signed certificate;
+    the gateway pins its SPKI SHA-256 from capabilities.pq.api_tls_spki_sha256
+    and never follows redirects). Loopback callers get plain HTTP on the same port.
 servers:
-  - url: http://{host}:9080
+  - url: https://{host}:9080
     variables:
       host:
         default: localhost
@@ -247,7 +251,17 @@ paths:
                 name: { type: string, maxLength: 64 }
                 wallet: { type: string, description: Owner wallet address (informational) }
                 wg_public_key: { type: string, description: Client-generated Curve25519 public key, base64 }
-                wg_preshared_key: { type: string, description: Optional client-generated PSK, base64 }
+                wg_preshared_key: { type: string, description: Optional client-generated PSK, base64. Mutually exclusive with wg_psk_sealed. }
+                wg_psk_sealed:
+                  type: string
+                  maxLength: 4096
+                  description: |
+                    Optional. An age v1 file encrypted to capabilities.pq.psk_recipient only,
+                    standard base64. Plaintext is exactly
+                    {"v":1,"psk":"<base64 32 bytes>","client_wg_public_key":"...","node_wg_public_key":"...","node_id":"...","exp":<unix>}.
+                    The node checks every binding and that exp is in the future and at most
+                    10 minutes ahead. The PSK is then never returned (wireguard.psk_mode: sealed).
+                    Mutually exclusive with wg_preshared_key.
                 expires_at: { type: integer, format: int64, description: Unix seconds; 0 = no expiry }
       responses:
         "200": { description: Peer upserted, content: { application/json: { schema: { $ref: "#/components/schemas/CredentialBundle" } } } }
@@ -299,6 +313,24 @@ components:
           description: Coarse service states; the `drop` value uses the DropStatus state enum.
         drop:
           $ref: "#/components/schemas/DropCapability"
+        pq:
+          $ref: "#/components/schemas/PQCapability"
+    PQCapability:
+      type: object
+      description: |
+        Post-quantum PSK delivery and the API certificate pin (ws-protocol.md,
+        "Post-quantum PSK delivery"). Never contains a secret. The recipient and
+        its signature appear together or not at all.
+      required: [v]
+      properties:
+        v: { type: integer, enum: [1] }
+        psk_recipient: { type: string, description: age hybrid recipient (ML-KEM-768 + X25519), "age1pq1..." }
+        psk_recipient_sig:
+          type: string
+          description: |
+            Standard base64 Ed25519 signature by the libp2p identity key in node_id over
+            "erebrus-pq-v1\n" + node_id + "\n" + node_wg_public_key + "\n" + psk_recipient.
+        api_tls_spki_sha256: { type: string, pattern: "^[0-9a-f]{64}$", description: SHA-256 of the API certificate SubjectPublicKeyInfo }
     DropCapability:
       type: object
       required: [enabled, accepts_public_uploads, webui_available]
@@ -365,6 +397,10 @@ components:
             endpoint: { type: string, example: "203.0.113.10:51820" }
             address: { type: string, example: "10.0.0.7/32" }
             dns: { type: string, example: "10.0.0.1" }
+            psk_mode:
+              type: string
+              enum: [sealed]
+              description: Present only for a peer whose PSK arrived sealed. The bundle (client_conf and singbox_profile) then omits the PSK.
         vless_uri:
           type: string
           description: vless:// share URI (REALITY, flow=xtls-rprx-vision)
