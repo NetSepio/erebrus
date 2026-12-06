@@ -25,22 +25,44 @@ import (
 	"github.com/NetSepio/erebrus/internal/store"
 	"github.com/NetSepio/erebrus/internal/wg"
 	"github.com/libp2p/go-libp2p/core/crypto"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 const testNodeID = "12D3KooWJ1TsijH7H5F74hfAD5XishQz3sxrmAtVY37GtNd9CqYf"
 
 // fakeWG records the peer set the service hands to the kernel.
 type fakeWG struct {
-	mu    sync.Mutex
-	peers []*store.Peer
+	mu       sync.Mutex
+	peers    []*store.Peer
+	syncFail error // when set, SyncPeers fails as the kernel would
 }
 
 func (f *fakeWG) BringUp(string, string) error { return nil }
 func (f *fakeWG) SyncPeers(_ string, peers []*store.Peer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.syncFail != nil {
+		return f.syncFail
+	}
+	// Parse keys as the kernel sync does: one bad key fails the whole sync.
+	for _, p := range peers {
+		if _, err := wgtypes.ParseKey(p.WGPublicKey); err != nil {
+			return err
+		}
+		if p.WGPresharedKey != "" {
+			if _, err := wgtypes.ParseKey(p.WGPresharedKey); err != nil {
+				return err
+			}
+		}
+	}
 	f.peers = peers
 	return nil
+}
+
+func (f *fakeWG) failSync(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.syncFail = err
 }
 func (f *fakeWG) Stats(string) (wg.DeviceStats, error)            { return wg.DeviceStats{}, nil }
 func (f *fakeWG) PeerTransfers(string) ([]wg.PeerTransfer, error) { return nil, nil }

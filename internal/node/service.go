@@ -116,12 +116,17 @@ func (s *Service) UpsertPeer(ctx context.Context, id string, req api.PeerRequest
 	if id == "" {
 		id = uuid.NewString()
 	}
+	// Validation accepts keys with surrounding whitespace, so store them
+	// trimmed: WireGuard sync parses every stored key, and one it cannot parse
+	// fails the sync for every peer on this node.
+	req.WGPublicKey = strings.TrimSpace(req.WGPublicKey)
+	req.WGPresharedKey = strings.TrimSpace(req.WGPresharedKey)
 	if err := validatePeerInput(id, req); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", api.ErrInvalidPeer, err)
 	}
 	psk, sealed, err := s.peerPSK(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", api.ErrInvalidPeer, err)
 	}
 	gen := store.GeneratedCreds{
 		ProxyUUID:     uuid.NewString(),
