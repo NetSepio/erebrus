@@ -21,19 +21,6 @@ type Claims struct {
 	pvx.RegisteredClaims
 }
 
-// VerifyGatewayCall parses a gateway PASETO and checks it is a valid short-lived
-// gateway→node call for this node.
-func VerifyGatewayCall(token, gatewayPublicKeyHex, expectNodeID string) (*Claims, error) {
-	c, err := verifyGatewayCall(token, gatewayPublicKeyHex)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateNodeClaims(c, expectNodeID); err != nil {
-		return nil, err
-	}
-	return c, nil
-}
-
 // VerifyGatewayCallPurpose requires an exact purpose and exact node target.
 func VerifyGatewayCallPurpose(token, gatewayPublicKeyHex, expectNodeID, expectPurpose string) (*Claims, error) {
 	c, err := verifyGatewayCall(token, gatewayPublicKeyHex)

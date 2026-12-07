@@ -13,20 +13,21 @@ import (
 
 var warnOnce sync.Once
 
-// gatewayAuth guards peer-management APIs. Production requires a gateway-issued
-// short-lived PASETO (Authorization) plus the per-node key (X-Erebrus-Node-Key).
-// Debug mode still accepts the legacy bearer node key in Authorization.
-func (s *Server) gatewayAuth() gin.HandlerFunc {
-	return s.gatewayAuthForPurpose("")
+// Only peer routes support the legacy debug credentials.
+func (s *Server) peerAuth(purpose string) gin.HandlerFunc {
+	return s.gatewayAuth(purpose, s.cfg.RunType == "debug")
 }
 
 func (s *Server) gatewayAuthForPurpose(purpose string) gin.HandlerFunc {
+	return s.gatewayAuth(purpose, false)
+}
+
+func (s *Server) gatewayAuth(purpose string, legacyDebug bool) gin.HandlerFunc {
 	nodeKey := s.cfg.EffectiveNodeKey()
 	gwPub := s.cfg.GatewayPublicKey
-	debug := s.cfg.RunType == "debug"
 	return func(c *gin.Context) {
 		if nodeKey == "" {
-			if debug && purpose == "" {
+			if legacyDebug {
 				warnOnce.Do(func() {
 					slog.Warn("NODE_KEY not set — peer API is UNAUTHENTICATED (debug only)")
 				})
@@ -45,22 +46,15 @@ func (s *Server) gatewayAuthForPurpose(purpose string) gin.HandlerFunc {
 		headerKey := strings.TrimSpace(c.GetHeader("X-Erebrus-Node-Key"))
 
 		if gwPub != "" && bearer != "" && headerKey != "" {
-			var err error
-			if purpose == "" {
-				_, err = gatewayauth.VerifyGatewayCall(bearer, gwPub, s.cfg.NodeID)
-			} else {
-				_, err = gatewayauth.VerifyGatewayCallPurpose(bearer, gwPub, s.cfg.NodeID, purpose)
-			}
-			if err == nil {
-				if subtle.ConstantTimeCompare([]byte(headerKey), []byte(nodeKey)) == 1 {
-					c.Next()
-					return
-				}
+			_, err := gatewayauth.VerifyGatewayCallPurpose(bearer, gwPub, s.cfg.NodeID, purpose)
+			if err == nil && subtle.ConstantTimeCompare([]byte(headerKey), []byte(nodeKey)) == 1 {
+				c.Next()
+				return
 			}
 		}
 
 		// Debug fallback: legacy single bearer (NODE_API_TOKEN style).
-		if purpose == "" && debug && bearer != "" && subtle.ConstantTimeCompare([]byte(bearer), []byte(nodeKey)) == 1 {
+		if legacyDebug && bearer != "" && subtle.ConstantTimeCompare([]byte(bearer), []byte(nodeKey)) == 1 {
 			c.Next()
 			return
 		}

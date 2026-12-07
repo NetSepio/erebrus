@@ -585,7 +585,13 @@ write_env_file() {
   fi
   WG_IPv4_SUBNET="${WG_IPv4_SUBNET:-100.64.0.1/24}"
   WG_IPv6_SUBNET="${WG_IPv6_SUBNET:-fd00:64:64::1/64}"
-  run tee "$f" >/dev/null <<EOF
+  # mktemp creates the file owner-only before it receives any credentials.
+  (
+    local tmp
+    tmp="$(run mktemp -- "${f}.tmp.XXXXXXXX")" || exit 1
+    trap 'run rm -f -- "$tmp"' EXIT
+    run chmod 600 "$tmp" || exit 1
+    run tee "$tmp" >/dev/null <<EOF || exit 1
 # Erebrus v2 node — generated $(date '+%F %T')
 # See .env.example in the repo for field documentation.
 RUNTYPE=release
@@ -639,7 +645,8 @@ $(profile_env_block)
 STATE_DIR=${STATE_DIR}
 CHAIN_REGISTRATION=${CHAIN_REGISTRATION:-off}
 EOF
-  run chmod 600 "$f"
+    run mv -fT -- "$tmp" "$f" || exit 1
+  ) || return 1
   ok "Wrote config: $f"
 }
 
@@ -869,7 +876,7 @@ validate_and_summary() {
   echo "  WireGuard: ${WG_ENDPOINT_HOST}:${WG_PORT}/udp"
   echo "  Stealth  : VLESS+REALITY :${STEALTH_TCP_PORT}/tcp · Hysteria2 :${STEALTH_UDP_PORT}/udp"
   echo "  P2P      : ${WG_ENDPOINT_HOST}:${P2P_PORT}/tcp"
-  echo "  Node API key: ${NODE_API_TOKEN}"
+  echo "  Node API key: see NODE_KEY in $INSTALL_DIR/.env"
   echo "  Verify   : docker exec $container /app/erebrus status"
   if [[ "$DROP" == "true" ]]; then
     echo "  Drop     : ${DROP_STATE} (gateway-only file access; swarm ${DROP_SWARM_PORT}/tcp+udp)"

@@ -82,6 +82,11 @@ func Run(cfg *config.Config) error {
 		slog.Warn("Drop initialization failed; VPN remains available", "err", err)
 	}
 
+	// Credentials from the previous process become usable after this boot's
+	// interface setup succeeds. Stop startup if we cannot invalidate them.
+	if err := st.SetPeersSynced(ctx, false); err != nil {
+		return fmt.Errorf("reset WireGuard peer confirmations: %w", err)
+	}
 	wgm := wg.New(cfg, st, wg.NewController())
 	wgErr := wgm.Init(ctx)
 	wgOK := wgErr == nil

@@ -191,11 +191,11 @@ func (g *GatewayBridge) BuildHeartbeat(status string) gatewayclient.Heartbeat {
 	}
 }
 
-// countSealedPeers counts enabled, unexpired peers whose PSK arrived sealed.
+// countSealedPeers counts confirmed, enabled, unexpired peers whose PSK arrived sealed.
 func countSealedPeers(peers []*store.Peer, now time.Time) int {
 	n := 0
 	for _, p := range peers {
-		if p.PSKSealed && p.Enabled && (p.ExpiresAt == 0 || p.ExpiresAt > now.Unix()) {
+		if p.WGSynced && p.PSKSealed && p.Enabled && (p.ExpiresAt == 0 || p.ExpiresAt > now.Unix()) {
 			n++
 		}
 	}

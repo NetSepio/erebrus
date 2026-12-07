@@ -3,6 +3,8 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -11,6 +13,8 @@ import (
 	"time"
 
 	"github.com/NetSepio/erebrus/internal/api"
+	"github.com/NetSepio/erebrus/internal/gatewayauth"
+	"github.com/vk-rv/pvx"
 )
 
 // TestPeerUpsertStatusSeparatesRefusalFromFailure pins the status the peer
@@ -113,5 +117,59 @@ func TestPaddedKeysAreStoredTrimmed(t *testing.T) {
 	peers, _ := f.st.ListPeers(ctx)
 	if len(peers) != 2 {
 		t.Fatalf("%d peers stored, want 2 (a padded key re-registered as a new peer)", len(peers))
+	}
+}
+
+func TestReleasePeerRoutesRequireTheirSignedPurpose(t *testing.T) {
+	f := newSealedFixture(t)
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.RunType, f.cfg.NodeID, f.cfg.NodeKey = "release", testNodeID, "fixture-node-key"
+	f.cfg.GatewayPublicKey = hex.EncodeToString(pub)
+	router := api.NewServer(f.cfg, f.svc, api.Identity{PeerID: testNodeID}).Router()
+	peer := api.PeerRequest{Name: "phone", WGPublicKey: newKey(t)}
+	if _, err := f.svc.UpsertPeer(t.Context(), "existing", peer); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := []struct {
+		method, path, purpose string
+		status                int
+	}{
+		{"GET", "/api/v2/peers", "peer_list", 200},
+		{"PUT", "/api/v2/peers/existing", "peer_upsert", 200},
+		{"DELETE", "/api/v2/peers/absent", "peer_delete", 204},
+		{"GET", "/api/v2/peers/existing/credentials", "peer_credentials", 200},
+	}
+	for _, route := range routes {
+		for _, purpose := range []string{"peer_list", "peer_upsert", "peer_delete", "peer_credentials", "drop_read", ""} {
+			now := time.Now()
+			exp := now.Add(time.Minute)
+			token, err := pvx.NewPV4Public().Sign(pvx.NewAsymmetricSecretKey(priv, pvx.Version4), &gatewayauth.Claims{
+				Role: "gateway_call", NodeID: testNodeID, Purpose: purpose,
+				RegisteredClaims: pvx.RegisteredClaims{IssuedAt: &now, Expiration: &exp},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(route.method, route.path, bytes.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("X-Erebrus-Node-Key", f.cfg.NodeKey)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			want := http.StatusUnauthorized
+			if purpose == route.purpose {
+				want = route.status
+			}
+			if rec.Code != want {
+				t.Errorf("%s %s with purpose %q: got %d, want %d", route.method, route.path, purpose, rec.Code, want)
+			}
+		}
 	}
 }

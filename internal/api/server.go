@@ -122,14 +122,11 @@ func (s *Server) Router() *gin.Engine {
 	v2.GET("/status", s.handleStatus)
 	v2.GET("/stats", s.handleStats) // coarse public aggregates for the dashboard
 
-	authed := v2.Group("")
-	authed.Use(s.gatewayAuth())
-	{
-		authed.GET("/peers", s.handleListPeers)
-		authed.PUT("/peers/:id", s.handlePutPeer)
-		authed.DELETE("/peers/:id", s.handleDeletePeer)
-		authed.GET("/peers/:id/credentials", s.handleCredentials)
-	}
+	peers := v2.Group("/peers")
+	peers.GET("", s.peerAuth("peer_list"), s.handleListPeers)
+	peers.PUT("/:id", s.peerAuth("peer_upsert"), s.handlePutPeer)
+	peers.DELETE("/:id", s.peerAuth("peer_delete"), s.handleDeletePeer)
+	peers.GET("/:id/credentials", s.peerAuth("peer_credentials"), s.handleCredentials)
 	if s.drop != nil {
 		dropAPI := v2.Group("/drop")
 		dropAPI.GET("/status", s.gatewayAuthForPurpose("drop_status"), s.handleDropStatus)

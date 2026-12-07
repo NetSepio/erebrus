@@ -2,6 +2,7 @@ package wg
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -133,12 +134,16 @@ func TestExpireOnceRemovesExpiredPeerAndLeavesActive(t *testing.T) {
 
 type recordingController struct {
 	syncs int
+	fail  bool
 	last  []*store.Peer
 }
 
 func (r *recordingController) BringUp(string, string) error { return nil }
 func (r *recordingController) SyncPeers(_ string, peers []*store.Peer) error {
 	r.syncs++
+	if r.fail {
+		return errors.New("test sync failure")
+	}
 	r.last = peers
 	return nil
 }
@@ -165,5 +170,35 @@ func testWGConfig(t *testing.T) *config.Config {
 		WGEndpointHost: "127.0.0.1",
 		WGEndpointPort: "51820",
 		WGIPv4Subnet:   "10.0.0.1/16",
+	}
+}
+
+func TestPeriodicSyncRetriesFailedAddsAndDeletes(t *testing.T) {
+	ctx := t.Context()
+	st := testStore(t)
+	ctrl := &recordingController{fail: true}
+	m := New(testWGConfig(t), st, ctrl)
+	if err := m.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	p := &store.Peer{ID: "pending", WGPublicKey: mustPeerKey(t).String(), Enabled: true}
+	if _, err := m.UpsertPeer(ctx, p, store.GeneratedCreds{}); err == nil {
+		t.Fatal("expected sync failure")
+	}
+	ctrl.fail = false
+	if err := m.expireOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := st.GetPeer(ctx, p.ID)
+	if err != nil || !stored.WGSynced || len(ctrl.last) != 1 {
+		t.Fatal("pending peer was not applied and confirmed on the next tick")
+	}
+	ctrl.fail = true
+	if err := m.DeletePeer(ctx, p.ID); err == nil {
+		t.Fatal("expected delete sync failure")
+	}
+	ctrl.fail = false
+	if err := m.expireOnce(ctx); err != nil || len(ctrl.last) != 0 {
+		t.Fatal("failed removal was not applied on the next tick")
 	}
 }

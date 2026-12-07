@@ -397,3 +397,45 @@ func TestHelloAndHeartbeatCarryPQ(t *testing.T) {
 		t.Fatalf("heartbeat load = %+v", hb.Load)
 	}
 }
+
+func TestFailedSealedUpdateWithholdsCredentialsUntilApplied(t *testing.T) {
+	f := newSealedFixture(t)
+	ctx := t.Context()
+	pub := newKey(t)
+	if _, err := f.svc.UpsertPeer(ctx, "existing", api.PeerRequest{Name: "phone", WGPublicKey: pub}); err != nil {
+		t.Fatal(err)
+	}
+	psk := newKey(t)
+	sealed := sealTo(t, f.keys.Recipient(), sealedBody(t, psk, pub, f.svc.wg.ServerPublicKey(), testNodeID, time.Now().Add(time.Minute).Unix()))
+	f.ctrl.failSync(errors.New("test sync failure"))
+	if bundle, err := f.svc.UpsertPeer(ctx, "existing", api.PeerRequest{Name: "phone", WGPublicKey: pub, WGPSKSealed: sealed}); err == nil || bundle != nil {
+		t.Fatal("failed sync returned a bundle or succeeded")
+	}
+	if got, ok := f.ctrl.installedPSK(pub); !ok || got != "" {
+		t.Fatal("live peer changed after failed sync")
+	}
+	router := api.NewServer(f.cfg, f.svc, api.Identity{}).Router()
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v2/peers/existing/credentials", nil))
+	if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), psk) {
+		t.Fatal("pending peer credentials were not withheld")
+	}
+	bridge := &GatewayBridge{svc: f.svc}
+	if count := bridge.BuildHeartbeat("online").Load.WGPeersPQ; count == nil || *count != 0 {
+		t.Fatal("pending peer counted as PQ")
+	}
+	f.ctrl.failSync(nil)
+	// Another successful reconciliation also installs the pending change.
+	if err := f.svc.DeletePeer(ctx, "absent"); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := f.ctrl.installedPSK(pub); !ok || got != psk {
+		t.Fatal("retry did not install desired PSK")
+	}
+	if b, err := f.svc.Credentials(ctx, "existing"); err != nil || b.WireGuard.PSKMode != api.PSKModeSealed {
+		t.Fatal("confirmed peer credentials unavailable")
+	}
+	if count := bridge.BuildHeartbeat("online").Load.WGPeersPQ; count == nil || *count != 1 {
+		t.Fatal("confirmed peer missing from heartbeat")
+	}
+}

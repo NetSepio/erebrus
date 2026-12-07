@@ -45,6 +45,7 @@ type Peer struct {
 	// PSKSealed is true when WGPresharedKey arrived as a sealed blob only this
 	// node could open. The PSK is then never returned to a caller.
 	PSKSealed bool
+	WGSynced  bool // desired peer state was successfully applied to WireGuard
 }
 
 // Open opens (creating if necessary) the SQLite database at path and applies
@@ -99,7 +100,10 @@ func (s *Store) migrate() error {
 	}
 	// The SQL files above run on every boot, so they must be idempotent and
 	// cannot carry a plain ALTER TABLE ... ADD COLUMN. Added columns go here.
-	return s.ensureColumn("peers", "psk_sealed", "INTEGER NOT NULL DEFAULT 0")
+	if err := s.ensureColumn("peers", "psk_sealed", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	return s.ensureColumn("peers", "wg_synced", "INTEGER NOT NULL DEFAULT 0")
 }
 
 // ensureColumn adds a column unless the table already has it. table, column
@@ -181,6 +185,13 @@ func (s *Store) DeleteSettings(ctx context.Context, keys ...string) error {
 
 // --- peers ---
 
+// SetPeersSynced records the result of a full interface reconciliation. The
+// WireGuard manager serializes peer mutations through the confirmation write.
+func (s *Store) SetPeersSynced(ctx context.Context, synced bool) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE peers SET wg_synced = ? WHERE wg_synced != ?`, synced, synced)
+	return err
+}
+
 // GetPeer returns a peer by id.
 func (s *Store) GetPeer(ctx context.Context, id string) (*Peer, error) {
 	row := s.db.QueryRowContext(ctx, selectCols+` WHERE id = ?`, id)
@@ -254,11 +265,12 @@ func (s *Store) UpsertPeer(ctx context.Context, in *Peer, subnet string, gen Gen
 		existing.WGPublicKey = in.WGPublicKey
 		existing.WGPresharedKey = in.WGPresharedKey
 		existing.PSKSealed = in.PSKSealed
+		existing.WGSynced = false
 		existing.Enabled = in.Enabled
 		existing.ExpiresAt = in.ExpiresAt
 		existing.UpdatedAt = now
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE peers SET name=?, wallet=?, wg_public_key=?, wg_preshared_key=?, psk_sealed=?,
+			`UPDATE peers SET wg_synced=0, name=?, wallet=?, wg_public_key=?, wg_preshared_key=?, psk_sealed=?,
 			 enabled=?, updated_at=?, expires_at=? WHERE id=?`,
 			existing.Name, existing.Wallet, existing.WGPublicKey, existing.WGPresharedKey, boolToInt(existing.PSKSealed),
 			boolToInt(existing.Enabled), existing.UpdatedAt, existing.ExpiresAt, existing.ID); err != nil {
@@ -311,7 +323,7 @@ type GeneratedCreds struct {
 }
 
 const selectCols = `SELECT id,name,wallet,wg_public_key,wg_allowed_ip,wg_preshared_key,psk_sealed,
- proxy_uuid,proxy_password,enabled,created_at,updated_at,expires_at FROM peers`
+ proxy_uuid,proxy_password,enabled,created_at,updated_at,expires_at,wg_synced FROM peers`
 
 type scanner interface {
 	Scan(dest ...any) error
@@ -321,7 +333,7 @@ func scanPeer(sc scanner) (*Peer, error) {
 	var p Peer
 	var enabled, sealed int
 	err := sc.Scan(&p.ID, &p.Name, &p.Wallet, &p.WGPublicKey, &p.WGAllowedIP, &p.WGPresharedKey, &sealed,
-		&p.ProxyUUID, &p.ProxyPassword, &enabled, &p.CreatedAt, &p.UpdatedAt, &p.ExpiresAt)
+		&p.ProxyUUID, &p.ProxyPassword, &enabled, &p.CreatedAt, &p.UpdatedAt, &p.ExpiresAt, &p.WGSynced)
 	if err != nil {
 		return nil, err
 	}

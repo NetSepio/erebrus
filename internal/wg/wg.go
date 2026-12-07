@@ -33,6 +33,7 @@ type Manager struct {
 	ctrl Controller
 
 	applyMu    sync.Mutex
+	retrySync  bool // protected by applyMu, includes failed deletes
 	mu         sync.RWMutex
 	privateKey string
 	publicKey  string
@@ -54,10 +55,17 @@ func (m *Manager) Init(ctx context.Context) error {
 	if err := os.MkdirAll(m.cfg.WGConfDir, 0o700); err != nil {
 		return err
 	}
-	if err := m.writeServerConf(ctx); err != nil {
+	peers, err := m.st.ListPeers(ctx)
+	if err != nil {
+		return err
+	}
+	if err := m.writeServerConf(m.tunnelPeers(activePeers(peers, time.Now()))); err != nil {
 		return err
 	}
 	if err := m.ctrl.BringUp(m.cfg.WGInterface, m.confPath()); err != nil {
+		return err
+	}
+	if err := m.st.SetPeersSynced(ctx, true); err != nil {
 		return err
 	}
 	go m.expiryLoop(ctx)
@@ -75,9 +83,6 @@ func (m *Manager) ServerPublicKey() string {
 func (m *Manager) Endpoint() string {
 	return fmt.Sprintf("%s:%s", m.cfg.WGEndpointHost, m.cfg.WGEndpointPort)
 }
-
-// Subnet returns the configured IPv4 subnet (server host CIDR).
-func (m *Manager) Subnet() string { return m.cfg.WGIPv4Subnet }
 
 // Stats returns a live device snapshot (transfer counters, active peers).
 // Returns a zero value when the interface is not up (e.g. dev without NET_ADMIN).
@@ -98,19 +103,51 @@ func (m *Manager) PeerTransfers() []PeerTransfer {
 	return pt
 }
 
-// Apply re-renders the interface config from the current peer set and syncs the
-// live peer list. Call after any peer add/update/remove.
-func (m *Manager) Apply(ctx context.Context) error {
+// UpsertPeer serializes the desired-state write, live update and confirmation.
+func (m *Manager) UpsertPeer(ctx context.Context, in *store.Peer, gen store.GeneratedCreds) (*store.Peer, error) {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
-	if err := m.writeServerConf(ctx); err != nil {
+	p, err := m.st.UpsertPeer(ctx, in, m.cfg.WGIPv4Subnet, gen)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.apply(ctx); err != nil {
+		return nil, err
+	}
+	p.WGSynced = true
+	return p, nil
+}
+
+// DeletePeer removes a peer from desired state and reconciles the interface.
+func (m *Manager) DeletePeer(ctx context.Context, id string) error {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	if err := m.st.DeletePeer(ctx, id); err != nil {
 		return err
 	}
+	return m.apply(ctx)
+}
+
+// apply runs under applyMu. A failed apply is retried on the next expiry tick.
+// Startup always reconciles the full persisted set, including removals.
+func (m *Manager) apply(ctx context.Context) error {
+	m.retrySync = true
 	peers, err := m.st.ListPeers(ctx)
 	if err != nil {
 		return err
 	}
-	return m.ctrl.SyncPeers(m.cfg.WGInterface, m.tunnelPeers(activePeers(peers, time.Now())))
+	active := m.tunnelPeers(activePeers(peers, time.Now()))
+	if err := m.writeServerConf(active); err != nil {
+		return err
+	}
+	if err := m.ctrl.SyncPeers(m.cfg.WGInterface, active); err != nil {
+		return err
+	}
+	if err := m.st.SetPeersSynced(ctx, true); err != nil {
+		return err
+	}
+	m.retrySync = false
+	return nil
 }
 
 // ClientConfig renders a wg-quick config for a peer, with the private key left
@@ -167,11 +204,7 @@ func (m *Manager) loadOrCreateKeys(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) writeServerConf(ctx context.Context) error {
-	peers, err := m.st.ListPeers(ctx)
-	if err != nil {
-		return err
-	}
+func (m *Manager) writeServerConf(active []*store.Peer) error {
 	m.mu.RLock()
 	priv := m.privateKey
 	m.mu.RUnlock()
@@ -184,7 +217,7 @@ func (m *Manager) writeServerConf(ctx context.Context) error {
 		PostUp:     m.cfg.WGPostUp,
 		PreDown:    m.cfg.WGPreDown,
 		PostDown:   m.cfg.WGPostDown,
-		Peers:      m.tunnelPeers(activePeers(peers, time.Now())),
+		Peers:      active,
 	})
 	if err != nil {
 		return err
@@ -239,13 +272,18 @@ func (m *Manager) expiryLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if err := m.expireOnce(ctx); err != nil && ctx.Err() == nil {
-				slog.Warn("wireguard expiry sync failed", "err", err)
+				slog.Warn("wireguard peer sync failed", "err", err)
 			}
 		}
 	}
 }
 
 func (m *Manager) expireOnce(ctx context.Context) error {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	if m.retrySync {
+		return m.apply(ctx)
+	}
 	peers, err := m.st.ListPeers(ctx)
 	if err != nil {
 		return err
@@ -253,7 +291,7 @@ func (m *Manager) expireOnce(ctx context.Context) error {
 	if !hasExpiredEnabledPeer(peers, time.Now()) {
 		return nil
 	}
-	return m.Apply(ctx)
+	return m.apply(ctx)
 }
 
 func hasExpiredEnabledPeer(peers []*store.Peer, now time.Time) bool {

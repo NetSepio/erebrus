@@ -142,12 +142,12 @@ func (s *Service) UpsertPeer(ctx context.Context, id string, req api.PeerRequest
 		Enabled:        true,
 		ExpiresAt:      req.ExpiresAt,
 	}
-	peer, err := s.st.UpsertPeer(ctx, in, s.wg.Subnet(), gen)
+	peer, err := s.wg.UpsertPeer(ctx, in, gen)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.wg.Apply(ctx); err != nil {
-		return nil, err
+	if peer.ExpiresAt > 0 && peer.ExpiresAt <= time.Now().Unix() {
+		return nil, fmt.Errorf("%w: peer expired during provisioning", api.ErrInvalidPeer)
 	}
 	if s.metrics != nil {
 		s.metrics.PeerProvisioned.Inc()
@@ -179,10 +179,7 @@ func (s *Service) peerPSK(req api.PeerRequest) (string, bool, error) {
 
 // DeletePeer removes a peer and re-syncs WireGuard. Idempotent.
 func (s *Service) DeletePeer(ctx context.Context, id string) error {
-	if err := s.st.DeletePeer(ctx, id); err != nil {
-		return err
-	}
-	if err := s.wg.Apply(ctx); err != nil {
+	if err := s.wg.DeletePeer(ctx, id); err != nil {
 		return err
 	}
 	if s.metrics != nil {
@@ -201,6 +198,9 @@ func (s *Service) Credentials(ctx context.Context, id string) (*api.CredentialBu
 	if !peer.Enabled || (peer.ExpiresAt > 0 && peer.ExpiresAt <= time.Now().Unix()) {
 		return nil, store.ErrNotFound
 	}
+	if !peer.WGSynced {
+		return nil, api.ErrPeerPending
+	}
 	return s.buildBundle(peer)
 }
 
@@ -213,7 +213,7 @@ func (s *Service) ListPeers(ctx context.Context) ([]api.PeerInfo, error) {
 	now := time.Now().Unix()
 	out := make([]api.PeerInfo, 0, len(peers))
 	for _, p := range peers {
-		enabled := p.Enabled && (p.ExpiresAt == 0 || p.ExpiresAt > now)
+		enabled := p.WGSynced && p.Enabled && (p.ExpiresAt == 0 || p.ExpiresAt > now)
 		out = append(out, api.PeerInfo{
 			ID: p.ID, Name: p.Name, WGAllowedIP: p.WGAllowedIP,
 			Enabled: enabled, CreatedAt: p.CreatedAt, ExpiresAt: p.ExpiresAt,
