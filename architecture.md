@@ -1,41 +1,43 @@
-# Node Architecture
+# Node architecture
 
-The Erebrus node is a single Go binary (`cmd/erebrus`) plus a SQLite state file. Drop deployments add an optional Kubo sidecar on the same private Compose network; VPN startup and readiness do not depend on Kubo.
+An Erebrus node is the exit for VPN traffic. The gateway helps a device find a node and authorizes its connection. Once the tunnel is up, the device sends packets to the node, which forwards them to their destination. [Illustrated guide to key delivery and traffic](post-quantum.md#follow-the-key)
 
-## Packages
+## WireGuard and the stealth carriers
 
-<table><thead><tr><th>Package</th><th width="401.8515625">Responsibility</th></tr></thead><tbody><tr><td><code>internal/config</code></td><td>Environment-derived configuration + helpers.</td></tr><tr><td><code>internal/store</code></td><td>SQLite persistence: peers, node settings/secrets, race-free IP allocation.</td></tr><tr><td><code>internal/wg</code></td><td>WireGuard server: keypair, interface/peer config rendering, live sync via <code>wgctrl</code>.</td></tr><tr><td><code>internal/stealth</code></td><td>Embedded sing-box: VLESS+REALITY and Hysteria2 carriers + client profile/URI generation.</td></tr><tr><td><code>internal/p2p</code></td><td>libp2p identity + DID derived from the mnemonic; DHT advertise.</td></tr><tr><td><code>internal/drop</code></td><td>Bounded Kubo RPC client, deterministic sidecar identity handoff, health, and capacity state.</td></tr><tr><td><code>internal/registrar</code></td><td>On-chain registration interface (no-op in v2.0; Solana later).</td></tr><tr><td><code>internal/node</code></td><td>Core service tying store + wg + stealth together; builds credential bundles.</td></tr><tr><td><code>internal/api</code></td><td>Gin REST surface under <code>/api/v2</code> + Prometheus <code>/metrics</code>.</td></tr><tr><td><code>internal/telemetry</code></td><td>Structured logging + metrics.</td></tr></tbody></table>
+Direct traffic uses WireGuard over UDP. The same WireGuard tunnel can also run inside VLESS + REALITY over TCP or Hysteria2 over QUIC. On the node, sing-box forwards the carrier traffic to the local WireGuard listener. The carrier does not provide a general-purpose internet proxy.
 
-## Stealth topology ("WireGuard is the endpoint")
+The node maintains carrier credentials separately from per-device WireGuard keys. Adding a VPN peer updates the WireGuard interface while existing carrier listeners continue serving traffic. The bundle includes a client configuration and, when enabled, the carrier information a client needs. For a sealed peer, the client supplies its locally held PSK when assembling the tunnel.
 
-When WireGuard's UDP is throttled or DPI-blocked, the **same** WireGuard tunnel is wrapped in a carrier that looks like ordinary internet traffic:
+## From a request to a working peer
 
+1. The gateway calls a private peer API with a short-lived, node-targeted PASETO signed for the operation and the per-node key.
+2. For a sealed request, the node uses its age identity to open the PSK. It checks the device’s WireGuard key, its own WireGuard key and node identity, and the message expiry.
+3. SQLite records the desired peer as unconfirmed. The node writes its WireGuard configuration and applies the peer set to the live interface. While an update is pending, credential fetches return `503`.
+4. After WireGuard accepts the configuration, the node can return the bundle and count the enabled, unexpired peer in its sealed-peer heartbeat total. The client checks traffic through the tunnel to confirm its own connection.
+
+The node rotates its age recipient weekly, retains the previous identity for a 24-hour grace period, and advertises the new recipient to the gateway. Existing WireGuard sessions keep their installed PSKs. [Protocol fields](ws-protocol.md)
+
+## Where to look in the source
+
+| Area | Package |
+| --- | --- |
+| Configuration and process startup | `internal/config`, `internal/nodeapp` |
+| Signed PQ capability, recipient rotation, and sealed PSK validation | `internal/pq` |
+| TLS on the node API and verification of gateway tokens | `internal/apitls`, `internal/gatewayauth` |
+| Node API, credential issuance, persistence, WireGuard reconciliation | `internal/api`, `internal/node`, `internal/store`, `internal/wg` |
+| Stealth carriers and client profiles | `internal/stealth` |
+| Node identity, discovery, optional on-chain registration | `internal/p2p`, `internal/registrar` |
+| Gateway communications and metrics | `internal/gatewayclient`, `internal/telemetry` |
+| Optional local IPFS storage via a private Kubo sidecar | `internal/drop` |
+
+## Build from source
+
+Use the Go version declared in `go.mod`. The Makefile includes the `with_utls` build tag required by the REALITY server.
+
+```bash
+make build
+make vet
+make test
 ```
-client ──WireGuard(UDP)──────────────────────────────▶ :51820  (fast path)
 
-client ──WG inside VLESS+REALITY(TCP:443)──┐
-                                           ├─▶ sing-box ─▶ 127.0.0.1:51820 ─▶ WireGuard
-client ──WG inside Hysteria2(QUIC:443)─────┘
-```
-
-Key properties:
-
-* **One shared carrier secret per node.** REALITY keypair/short-id, the VLESS UUID, the Hysteria2 password and a self-signed Hysteria2 cert are generated once and persisted in SQLite `node_settings`.
-* **Not an open proxy.** The carriers' `direct` outbound is pinned to `127.0.0.1:<wg-port>`, so a carrier connection can only ever reach the local WireGuard listener — never arbitrary internet hosts.
-* **Auth stays in WireGuard.** The shared secret only gets you to the WG door; you still need a registered WireGuard key to get a tunnel. No per-peer sing-box user management, so the sing-box instance never restarts on peer churn.
-
-The credential bundle a client receives therefore contains the WireGuard config **and** the carrier share URIs + a complete sing-box client profile that nests WireGuard inside the chosen carrier.
-
-## Drop topology
-
-```
-gateway ── node-private API ──▶ erebrus-node ── internal RPC :5001 ──▶ kubo
-                                                                     │
-internet ◀── swarm :4001/tcp+udp ────────────────────────────────────┘
-```
-
-The swarm listener is host-published. The Kubo gateway (`8080`) and RPC (`5001`) are internal to the VPN / authenticated node API and are never host-published. The shared `kubo_data` volume is mounted at `/var/lib/erebrus-kubo` in the node for the identity handoff and `/data/ipfs` in Kubo for the repository. Drop health is reported separately and is an optional readiness check.
-
-## Build tag
-
-The sing-box REALITY _server_ is gated behind `with_utls`. The binary **must** be built with it (`make build`, the Dockerfile, and CI all set it) or the REALITY inbound fails to start at runtime.
+The build produces `erebrus-node` and the compatible `erebrus` binary. Production containers use `docker/erebrus-node.Dockerfile`.

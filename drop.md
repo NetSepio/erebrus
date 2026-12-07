@@ -1,11 +1,8 @@
 # Erebrus Drop operations
 
-Erebrus Drop is an optional Kubo/IPFS sidecar for persistent, content-addressed
-storage. It is available with the Standard, Shield, and Sentinel Docker
-profiles.
+Enable Drop if you want your node to store files for Erebrus users. A separate service called Kubo stores and pins the data on disk. The gateway handles file requests. You can add Drop to a Standard, Shield, or Sentinel deployment.
 
-Drop failure affects only storage. WireGuard, stealth carriers, gateway
-registration, and overall VPN readiness continue independently.
+A sealed VPN key protects the connection to a VPN node. Encryption of a stored file depends on how the Drop client prepared that file. The storage service keeps the bytes it receives. An unavailable storage service affects Drop independently of VPN readiness.
 
 ## Install and configure
 
@@ -18,12 +15,12 @@ Enable Erebrus Drop (Kubo/IPFS storage)? [y/N]
 Uploads, reads, pin checks, and unpins remain available only through the
 authenticated Erebrus gateway-to-node API.
 
-For unattended installs:
+For unattended installs, supply the recovery phrase, access mode and registration token as described in the [node installation guide](node.md). Use the installer for your chosen profile.
 
 ```bash
-./install.sh --mode container --profile standard --drop --yes
-./install.sh --mode container --profile shield --drop --yes
-./install.sh --mode container --profile sentinel --drop --yes
+bash erebrus-install.sh --profile standard --drop --yes
+bash erebrus-install.sh --profile shield --drop --yes
+bash erebrus-install.sh --profile sentinel --drop --yes
 ```
 
 The only operator-facing settings are:
@@ -88,7 +85,7 @@ Normal upgrades reuse it.
 To disable Drop safely, rerun the installer with the same deployment profile:
 
 ```bash
-./install.sh --mode container --profile standard --no-drop --yes
+bash erebrus-install.sh --profile standard --no-drop --yes
 ```
 
 This writes `DROP_ENABLED=false` and stops Kubo without removing its container
@@ -97,14 +94,15 @@ volumes.
 
 Permanent Kubo removal is a separate destructive operation:
 
-1. Disable Drop and back up any required CIDs.
+1. Disable Drop and back up the repository or a verified copy of every file you need. A CID identifies content and cannot recover the only copy after its blocks are deleted.
 2. Find the exact volume:
    ```bash
    docker volume ls --filter label=com.docker.compose.volume=kubo_data
    ```
 3. Confirm no Kubo container uses it, then explicitly remove only that volume:
    ```bash
-   docker volume rm <exact-kubo-volume-name>
+   read -r -p "Exact Kubo volume name to delete: " kubo_volume
+   docker volume rm "${kubo_volume:?a Kubo volume name is required}"
    ```
 
 Never delete only `/data/ipfs/config` to resolve an identity conflict. Either
@@ -176,7 +174,7 @@ All Drop routes require both:
 2. A gateway-issued PASETO bearer token targeted to this node and carrying the
    exact purpose listed below.
 
-Debug mode does not bypass exact-purpose Drop authorization.
+Drop requires both credentials even in debug mode. Each token grants the operation in the table below. [Full node API contract](docs/node-api.openapi.yaml)
 
 | Method and path | Purpose | Behavior |
 |-----------------|---------|----------|
@@ -215,7 +213,7 @@ upload IDs, authorization values, private keys, or organization data.
 ```bash
 docker compose --env-file .env -f docker-compose.yml -f drop.yml ps
 docker compose --env-file .env -f docker-compose.yml -f drop.yml logs -f kubo
-docker compose exec erebrus-node wget -qO- http://127.0.0.1:9080/api/v2/status | \
+docker compose exec -T erebrus-node /app/erebrus status --json | \
   jq '.capabilities.drop, .capabilities.services.drop, (.readiness.checks[] | select(.id == "drop"))'
 ```
 

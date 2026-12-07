@@ -1,5 +1,7 @@
 # Erebrus Quantum: node work order (`feat/pq-plan`)
 
+> **Historical design document.** This work order describes the original implementation plan across several repositories. The published [post-quantum guide](../post-quantum.md) explains the node that ships today and how to check a live VPN session.
+
 Repo: `NetSepio/erebrus`. Save this file as `docs/PQ_PLAN.md`.
 Companion work orders on the same branch name: `erebrus-gateway`, `erebrus-vpn`, the AI repo, the Drop client repo.
 

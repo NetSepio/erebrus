@@ -1,24 +1,22 @@
 # Changelog
 
-Dates are the day the work landed on `main`. Entries under **Unreleased** are on
-`feat/zta-plan` and not merged yet.
+Dates are the day the work landed on `main`.
 
-## Unreleased — post-quantum PSK delivery (`feat/pq-ready`)
+## 2026-12-07 — post-quantum-ready WireGuard nodes
 
-### Release order
+Clients can now deliver a WireGuard preshared key that only the selected node can open. Compatible clients keep their own copy. The gateway forwards the encrypted request and the node confirms installation without returning the key. [How post-quantum protection works](post-quantum.md)
 
-**Upgrade the gateway first.** A node with this change refuses plain HTTP on
-`:9080` from any non-loopback address, so a gateway that still calls nodes over
-`http://` cannot provision peers on it. A gateway with the matching change
-calls a node over HTTPS only when the node advertises
-`capabilities.pq.api_tls_spki_sha256`, and keeps plain HTTP for older nodes,
-so it is safe to deploy against today's fleet. Its Drop client must take the
-same pinned path before Drop nodes upgrade.
+### Deployment and compatibility
 
-Merging to `main` publishes the node's `latest` image. Deploy the gateway
-before merging the node. Before rolling a node back to a pre-PQ binary,
-deprovision its sealed peers while the PQ-aware node is running. Older
-binaries read their stored PSKs as legacy keys and return them in credentials.
+Upgrade the gateway first. It needs to pin the node API certificate, sign each peer request for its route, and use the pinned route for Drop calls. Nodes with a pin accept TLS 1.3 from outside their loopback interface. A current gateway can also provision older nodes without a pin.
+
+Before downgrading to a binary from before sealed PSK support, remove sealed peers while the current node is still running. Older binaries can return their PSKs as legacy credentials.
+
+### Peer provisioning and installer fixes
+
+- Each peer route requires its own signed gateway purpose and the per-node key.
+- A stored peer update stays unconfirmed until WireGuard applies it. Credentials return `503` while pending, and the sealed-peer count excludes it. The running node retries failed changes, including deletions.
+- The installer writes its credential file with mode `0600` and replaces it atomically. Its summary identifies the file containing the node key.
 
 ### Added
 
@@ -34,7 +32,7 @@ binaries read their stored PSKs as legacy keys and return them in credentials.
 - **`capabilities.pq`** in `hello` and `/api/v2/status`: the age recipient,
   its Ed25519 signature by the node's libp2p identity key, and the API
   certificate pin. The identity lives in `node_settings` and never leaves it.
-- **`load.wg_peers_pq`** in `heartbeat`: enabled peers whose PSK arrived sealed.
+- **`load.wg_peers_pq`** in `heartbeat`: confirmed, enabled, unexpired peers whose PSK arrived sealed.
 - **Weekly recipient rotation.** The previous identity keeps opening PSKs sealed
   to it for 24 hours, then is deleted. The node sends a fresh `hello` on the
   open connection when it rotates.
@@ -46,7 +44,7 @@ binaries read their stored PSKs as legacy keys and return them in credentials.
   to every non-loopback caller, on the same socket. Loopback callers, the
   container healthcheck and `erebrus status`, keep plain HTTP. From the host, a
   published Docker port arrives from the bridge address, so use
-  `curl -k https://127.0.0.1:9080/...` or `docker compose exec`. The local
+  the in-container status command or verify the certificate pin. The local
   dashboard is `https://<node>:9080/` and a remote Prometheus scraper needs
   `scheme: https`.
 - Startup stops before gateway registration when the API certificate cannot
@@ -55,7 +53,7 @@ binaries read their stored PSKs as legacy keys and return them in credentials.
 - The `peers` table gains `psk_sealed`, added by an idempotent check at
   startup because the SQL migrations re-run on every boot.
 
-## Unreleased — zero-trust environment
+## 2026-11-27 — zero-trust environment
 
 ### TL;DR
 

@@ -1,37 +1,27 @@
-# Internal environment reference (developers / installers)
+# Environment settings
 
-End operators should use `erebrus status`, not this document.
+The installer writes its settings to `/opt/erebrus/.env` by default. This file contains the node recovery phrase and API key. Its owner-only permissions apply before the installer writes the first credential. Keep backups private.
 
-## File locations
-
-| Path | Used by |
-|------|---------|
-| `/opt/erebrus/.env` | Docker install (`docker compose --env-file`) |
-
-## Required bootstrap
+## Identity and access
 
 | Variable | Purpose |
-|----------|---------|
-| `MNEMONIC` | Node identity (12-word phrase) |
-| `EREBRUS_ACCESS` | `private` or `public` (gateway directory visibility) |
-| `WG_ENDPOINT_HOST` | Public IP address clients dial |
+| --- | --- |
+| `MNEMONIC` | Dedicated 12-word node recovery phrase. Reuse it when recovering the same node identity. |
+| `EREBRUS_ACCESS` | `private` limits use to authorized workspace members. `public` makes the node discoverable by eligible users. |
+| `EREBRUS_NODE_REGISTRATION_TOKEN` | Scoped token used to enroll the node with the gateway. |
+| `WG_ENDPOINT_HOST` | Public address clients dial. The installer detects it unless an override is supplied. |
+| `NODE_KEY` | Per-node secret the gateway sends in `X-Erebrus-Node-Key`. A release peer request also needs a signed PASETO for that operation. |
+| `NODE_API_TOKEN` | Legacy name for the per-node secret. |
 
-## Release-only
+The node creates and rotates its own post-quantum encryption identity. It advertises the public recipient and signature in `capabilities.pq`. Operators verify them through node status, and users check the protection of a connection in their app. [Verify a node](node.md#verify)
+
+## Optional Drop settings
 
 | Variable | Purpose |
-|----------|---------|
-| `NODE_API_TOKEN` | Bearer for peer API |
+| --- | --- |
+| `DROP_ENABLED` | Enable the Kubo storage sidecar integration. |
+| `DROP_STORAGE_MAX` | Kubo repository storage threshold. Default is `10GB`. |
+| `DROP_SWARM_PORT` | Published TCP and UDP port for IPFS peers. Default is `4001`. |
+| `DROP_WEBUI_ENABLED` | Enable the authenticated WebUI proxy on an eligible private node. |
 
-## Optional Drop
-
-| Variable | Purpose |
-|----------|---------|
-| `DROP_ENABLED` | Run the Docker-only Kubo sidecar integration |
-| `DROP_STORAGE_MAX` | Kubo repository storage limit, default `10GB` |
-| `DROP_SWARM_PORT` | Published Kubo TCP/UDP swarm port, default `4001` |
-| `DROP_WEBUI_ENABLED` | Enable the exact-purpose private WebUI proxy |
-
-Kubo RPC (`5001`) and the raw Kubo gateway (`8080`) are never host-published.
-Files are accessed only through the authenticated Erebrus API.
-
-See [`.env.example`](../.env.example) for the full internal template.
+The repository template lists the full set of node settings. [Environment template](https://github.com/NetSepio/erebrus/blob/main/.env.example)

@@ -1,50 +1,23 @@
-# Cloud deployment checklist
+# Prepare a cloud host
 
-Operators do **not** hand-edit `.env` files. Use the installer, then verify with `docker compose logs` or `curl /api/v2/status`.
+Reserve a static public IP and attach it to the Linux host that will run your exit node. Check that the provider allows VPN exits and that its bandwidth allowance suits the number of people you plan to serve. The installer recognizes x86-64 and ARM64 Linux. Use a node image built for your host architecture.
 
-## Access modes
+## Inbound ports
 
-| Mode | Who can connect |
-|------|-----------------|
-| **private** | You, your devices, and org members (not listed publicly) |
-| **public** | Entitled network users (listed in the public directory) |
+Apply these rules at both the cloud security group and the host firewall. If there is a router in front of the host, forward the same ports to it.
 
-`EREBRUS_NETWORK_PROFILE` controls Docker container networking: `bridge` (default) or `host-network`.
+| Default port | Allow from | Purpose |
+| --- | --- | --- |
+| `51820/udp` | VPN clients | Direct WireGuard tunnel |
+| `443/tcp` and `443/udp` | VPN clients using stealth | VLESS + REALITY over TCP and Hysteria2 over UDP |
+| `9080/tcp` | Erebrus gateway and authorized monitoring hosts | Node API, status, and metrics over TLS 1.3 |
+| `9002/tcp` | Network peers | libp2p discovery listener |
+| `4001/tcp` and `4001/udp` | IPFS peers, on Drop nodes only | Kubo swarm |
 
-## Ports (docker)
+Keep Kubo’s admin port `5001` and its raw gateway port `8080` on the private Compose network. For the node API, allow TLS to reach the node so the gateway can verify its pinned certificate.
 
-| Port | Proto | Purpose |
-|------|-------|---------|
-| 9080 | tcp | REST API |
-| 51820 | udp | WireGuard |
-| 443 | tcp | VLESS + REALITY (all nodes) |
-| 443 | udp | Hysteria2 (all nodes) |
-| 4001 | tcp + udp | Drop swarm only |
+## Before inviting users
 
-All nodes expose stealth on **443/tcp** and **443/udp**. `EREBRUS_ACCESS`
-controls directory visibility, not carrier ports.
-
-## Install
-
-```bash
-curl -fsSL https://erebrus.io/install.sh | \
-  MNEMONIC="..." \
-  EREBRUS_ACCESS=public \
-  EREBRUS_NODE_REGISTRATION_TOKEN="ere_reg_..." \
-  bash -s -- --yes --skip-checks
-```
-
-The installer detects the public IP for `WG_ENDPOINT_HOST`. Set it explicitly
-only when the node should advertise a different public IP address.
-
-Omit `--drop` or pass `--no-drop` for VPN-only deployment. Drop publishes swarm
-on `4001/tcp+udp`. Files are accessed only through the authenticated Erebrus
-API; admin RPC `5001` and the raw Kubo gateway `8080` remain private.
-
-## Verify
-
-```bash
-docker compose exec erebrus-node wget -qO- http://127.0.0.1:9080/api/v2/status | jq '.readiness'
-```
-
-Back up your **node identity** (12-word phrase) from installer output — it is never shown again in status.
+1. Install the node and check its readiness. The installer probes selected TCP ports from outside. A firewall rule restricted to the gateway can make an external API probe warn. Check reachability from the gateway itself. [Installation and verification](node.md)
+2. Connect a test device from a different network. Open a website over direct WireGuard and, if you offer stealth, test that route too. A local health check cannot establish that inbound UDP works from the internet.
+3. If users will rely on post-quantum protection, confirm the node advertises a signed recipient and the connected test device reports `pq_psk`. [How to check your post-quantum protection](post-quantum.md#how-to-check-your-post-quantum-protection)

@@ -1,10 +1,8 @@
 # Erebrus Node ↔ Gateway WebSocket Protocol
 
-This document is the source contract for the hand-mirrored Go message types in
-the Erebrus node and gateway repositories. Changes must remain additive within
-protocol v2 so older nodes and gateways can ignore fields they do not know.
+The gateway uses the control channel to discover what the node supports and receive health and usage updates. A node advertises its signed post-quantum key in `hello` and counts confirmed sealed peers in `heartbeat`. The VPN data path runs between the device and the node. [How key delivery works](post-quantum.md)
 
-Every frame uses the envelope:
+The examples below show selected fields from the v2 protocol. Each WebSocket message has a type and a data object.
 
 ```json
 {"type":"hello","data":{}}
@@ -134,7 +132,8 @@ from the node API. When the field is absent, the gateway keeps plain HTTP.
 { "load": { "wg_peers_registered": 42, "wg_peers_connected": 17, "wg_peers_pq": 9 } }
 ```
 
-- Count of enabled peers whose PSK was delivered sealed. Omitted by older
+- Count of confirmed, enabled, unexpired peers whose PSK was delivered sealed.
+  A peer is confirmed only after WireGuard has applied it. Omitted by older
   nodes; the gateway treats absence as unknown, not zero.
 
 ### Node REST: sealed PSK in `PUT /api/v2/peers/{id}`
@@ -147,7 +146,13 @@ Not a WebSocket message, recorded here because the gateway relays it:
   `{"v":1,"psk":"<base64 32 bytes>","client_wg_public_key":"...","node_wg_public_key":"...","node_id":"...","exp":<unix seconds>}`.
   The node accepts an `exp` in the future and at most 10 minutes ahead.
 - Response: for a sealed peer the bundle never contains the PSK and carries
-  `wireguard.psk_mode: "sealed"`. The field is absent for other peers.
+  `wireguard.psk_mode: "sealed"`. The field is absent for other peers. The
+  upsert returns that bundle only after WireGuard has applied the peer.
+  `GET /api/v2/peers/{id}/credentials` answers 503 while the peer is still
+  unconfirmed, including from process start until the interface is up.
+- Each peer route requires `X-Erebrus-Node-Key` and a gateway PASETO for this
+  node with that route's purpose: `peer_list`, `peer_upsert`, `peer_delete`
+  or `peer_credentials`. A token signed for a different purpose is refused.
 - The gateway forwards `wg_psk_sealed` (at most 4 KiB) unchanged and only to a
   PQ-capable node; otherwise it answers `PQ_UNAVAILABLE`. It never logs, stores
   or caches the value.

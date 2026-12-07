@@ -1,63 +1,19 @@
-# Introduction to Erebrus
+# Erebrus VPN
 
-Erebrus is a decentralized VPN (DePIN) that protects your privacy and security with no hidden tracking or logging. Anyone worldwide can run a node — on a physical server or a VM — and earn incentives, helping build a censorship-resistant network.
+Erebrus is an **open-source, post-quantum-ready decentralized VPN**. You choose the computer where your VPN tunnel ends. It can be a community node in a region you choose, or a private node your organization runs. When you browse through it, websites see the node’s IP address.
 
-For more details visit [erebrus.io](https://erebrus.io).
+Someone can record encrypted traffic today and keep it for years. On a compatible connection, your device creates an extra secret for WireGuard and encrypts it so only your chosen node can open it. The Erebrus gateway delivers the encrypted key. It can set up your connection without learning that secret. This helps protect recorded tunnel traffic against future advances in quantum computing.
 
-## Features
+## Make your first connection
 
-* WireGuard fast path with a SQLite-backed, race-free peer store.
-* **Stealth carriers** for restrictive networks: when WireGuard's UDP is throttled or DPI-blocked, the same tunnel is wrapped in an embedded sing-box transport that looks like ordinary internet traffic:
-  * **VLESS + REALITY** (`:443/tcp`) — presents as a real TLS session to a borrowed SNI.
-  * **Hysteria2** (`:443/udp`) — QUIC/HTTP3 with optional Salamander obfuscation.
-* libp2p identity + DID (`did:erebrus:<peerId>`) derived from a mnemonic.
-* Optional **Erebrus Drop** storage: a pinned Kubo/IPFS sidecar with a separate mnemonic-derived libp2p identity and persistent local pins.
-* HTTP REST API (`/api/v2`) and Prometheus `/metrics`.
+Install Erebrus VPN, sign in, select a node, and connect in **Auto** mode. The official download page links to Google Play and the iPhone beta. You can use a community node without running a server. [Get the app](https://erebrus.io/vpn) · [Connect and check your protection](connect.md)
 
-## Install a node
+## What you can choose and verify
 
-Linux only (x86\_64 / arm64). A node needs a **static, internet-routable public IP**, real bandwidth, and open ports (`9080/tcp`, `51820/udp`, `443/tcp`, `443/udp`, `9002/tcp`). Drop nodes additionally publish `4001/tcp+udp` for the IPFS swarm. The installer verifies the required TCP ports.
+- **Who runs your exit.** You can use a community node for everyday browsing, including on public Wi-Fi. Each device has its own WireGuard keys. Hosting a node yourself is an option if you want to control the exit or limit access to your team. [Can I trust a public node?](privacy.md#can-i-trust-a-public-node)
+- **How you reach it.** Use direct WireGuard on an open network. On a network that restricts VPN traffic, a stealth carrier can carry the same WireGuard tunnel. A connection provisioned with a sealed key keeps that protection over either route. [Connection modes](connect.md#choose-a-connection-mode)
+- **Whether this session uses a post-quantum key.** Node support is only the first step. On a compatible app build, look for `pq_psk` in connection diagnostics after the tunnel has carried traffic. A session marked `classical` has no confirmed post-quantum protection. [How sealed keys work](post-quantum.md)
 
-```bash
-curl -fsSL https://erebrus.io/install.sh | bash
-```
+## Run a node
 
-Non-interactive example:
-
-```bash
-curl -fsSL https://erebrus.io/install.sh | \
-  MNEMONIC="..." \
-  EREBRUS_ACCESS=public \
-  EREBRUS_NODE_REGISTRATION_TOKEN="ere_reg_..." \
-  bash -s -- --drop --yes
-```
-
-The installer detects the public IP and uses it as `WG_ENDPOINT_HOST`. Set `WG_ENDPOINT_HOST` explicitly only to override the detected public IP; NAT port forwarding remains the operator's responsibility.
-
-Drop is optional, works with the Standard, Shield, and Sentinel Docker profiles. Use `--no-drop` to stop the sidecar without deleting its persistent data. Files are accessed only through the authenticated Erebrus gateway.
-
-## Build from source
-
-The REALITY server requires a build tag, wired into the Makefile and Dockerfile:
-
-```bash
-make build      # go build -tags with_utls -o erebrus ./cmd/erebrus
-make test
-```
-
-## Dashboard
-
-Every node serves a local dashboard at `https://<node>:9080/` (TLS 1.3 with a self-signed certificate, so the browser asks you to accept it; plain HTTP is answered only on loopback) — intro, live stats (connected users, bandwidth, throughput, uptime), and the API reference. It reads only public, coarse aggregates (`/api/v2/status`, `/api/v2/stats`).
-
-## Docs
-
-* [architecture.md](architecture.md) — package layout and the stealth carrier topology.
-* [node.md](node.md) — running, configuring, and managing a node (ports, env reference, troubleshooting).
-* [drop.md](drop.md) — Drop installation, private APIs, metrics, and safe storage operations.
-* [cloud.md](cloud.md) — cloud deployment checklist.
-* [internal-env.md](internal-env.md) — internal environment reference for developers and installers.
-* [ws-protocol.md](ws-protocol.md) — node ↔ gateway WebSocket communication. The frozen v2.0 contract is maintained in the gateway repository; this copy is behind it.
-* [security-audit.md](security-audit.md) — data-capture inventory, threat model, and operator hardening.
-* [docs/node-api.openapi.yaml](docs/node-api.openapi.yaml) — the `/api/v2` REST contract.
-
-The REST surface lives under `/api/v2` (status, stats, peers CRUD, credentials, and gateway-private Drop operations); node status is public at `GET /api/v2/status`.
+For operators, this repository contains the node software. A Linux server with a static public IP can host a private workspace node or join the network as a public exit. The same node can optionally provide DNS filtering or store files for Erebrus Drop. [Install your node](node.md) · [Prepare a cloud host](cloud.md) · [Build from source](architecture.md#build-from-source)
