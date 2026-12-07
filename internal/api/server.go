@@ -50,6 +50,7 @@ type Server struct {
 	readinessFn        func() readiness.Input
 	wireGuardPublicKey func() string
 	serviceSnapshotFn  func() map[string]string
+	pqCapabilityFn     func() any
 	drop               *drop.Service
 	mu                 sync.RWMutex
 }
@@ -72,6 +73,12 @@ func (s *Server) SetWireGuardPublicKeyProvider(fn func() string) {
 // SetServiceSnapshot supplies attached service health for /api/v2/status.
 func (s *Server) SetServiceSnapshot(fn func() map[string]string) {
 	s.serviceSnapshotFn = fn
+}
+
+// SetPQCapability supplies capabilities.pq for /api/v2/status. The function
+// returns nil when the node has nothing to advertise.
+func (s *Server) SetPQCapability(fn func() any) {
+	s.pqCapabilityFn = fn
 }
 
 // SetDropService enables the optional exact-purpose Drop API.
@@ -172,6 +179,25 @@ func (s *Server) handleStatus(c *gin.Context) {
 		wgPub = s.wireGuardPublicKey()
 	}
 	wgHost := s.cfg.WGEndpointHost
+	capabilities := map[string]any{
+		"access_mode":        s.cfg.Mode.RuntimeMode,
+		"access_label":       readiness.AccessModeLabel(s.cfg.Mode.RuntimeMode),
+		"access_hint":        readiness.AccessModeHint(s.cfg.Mode.RuntimeMode),
+		"region_label":       readiness.RegionLabel(s.cfg.Region),
+		"zone_label":         readiness.ZoneLabel(s.cfg.Zone),
+		"network_profile":    s.cfg.Mode.NetworkProfile,
+		"deployment_profile": s.cfg.ErebrusProfile,
+		"firewall_provider":  s.cfg.FirewallProvider,
+		"stealth":            s.cfg.EnableStealth,
+		"public_api_url":     readiness.PublicAPIURL(s.cfg),
+		"services":           s.servicesSnapshot(),
+		"drop":               s.publicDropCapability(),
+	}
+	if s.pqCapabilityFn != nil {
+		if pq := s.pqCapabilityFn(); pq != nil {
+			capabilities["pq"] = pq
+		}
+	}
 	c.JSON(http.StatusOK, StatusResponse{
 		Version:    s.cfg.Version,
 		NodeName:   s.cfg.NodeName,
@@ -189,22 +215,9 @@ func (s *Server) handleStatus(c *gin.Context) {
 				Endpoint:  wgHost + ":" + strconv.Itoa(wgPort),
 			},
 		},
-		Capabilities: map[string]any{
-			"access_mode":        s.cfg.Mode.RuntimeMode,
-			"access_label":       readiness.AccessModeLabel(s.cfg.Mode.RuntimeMode),
-			"access_hint":        readiness.AccessModeHint(s.cfg.Mode.RuntimeMode),
-			"region_label":       readiness.RegionLabel(s.cfg.Region),
-			"zone_label":         readiness.ZoneLabel(s.cfg.Zone),
-			"network_profile":    s.cfg.Mode.NetworkProfile,
-			"deployment_profile": s.cfg.ErebrusProfile,
-			"firewall_provider":  s.cfg.FirewallProvider,
-			"stealth":            s.cfg.EnableStealth,
-			"public_api_url":     readiness.PublicAPIURL(s.cfg),
-			"services":           s.servicesSnapshot(),
-			"drop":               s.publicDropCapability(),
-		},
-		Protocols: protocols,
-		Readiness: rep,
+		Capabilities: capabilities,
+		Protocols:    protocols,
+		Readiness:    rep,
 	})
 }
 

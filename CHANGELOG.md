@@ -3,6 +3,58 @@
 Dates are the day the work landed on `main`. Entries under **Unreleased** are on
 `feat/zta-plan` and not merged yet.
 
+## Unreleased — post-quantum PSK delivery (`feat/pq-ready`)
+
+### Release order
+
+**Upgrade the gateway first.** A node with this change refuses plain HTTP on
+`:9080` from any non-loopback address, so a gateway that still calls nodes over
+`http://` cannot provision peers on it. A gateway with the matching change
+calls a node over HTTPS only when the node advertises
+`capabilities.pq.api_tls_spki_sha256`, and keeps plain HTTP for older nodes,
+so it is safe to deploy against today's fleet. Its Drop client must take the
+same pinned path before Drop nodes upgrade.
+
+Merging to `main` publishes the node's `latest` image. Deploy the gateway
+before merging the node. Before rolling a node back to a pre-PQ binary,
+deprovision its sealed peers while the PQ-aware node is running. Older
+binaries read their stored PSKs as legacy keys and return them in credentials.
+
+### Added
+
+- **Sealed WireGuard PSKs.** `PUT /api/v2/peers/{id}` accepts `wg_psk_sealed`,
+  an age file sealed to this node's hybrid recipient (ML-KEM-768 + X25519,
+  `filippo.io/age` v1.3.2). The node opens it, checks that it names this
+  client's WireGuard key, this node's WireGuard key and node id, and that it
+  expires within 10 minutes, then installs the PSK. The bundle for such a peer
+  never contains the PSK, in `client_conf`, the sing-box profile or
+  `GET /peers/{id}/credentials`, and carries `wireguard.psk_mode: "sealed"`.
+  `wg_preshared_key` and peers without a PSK behave as before; sending both
+  fields is rejected.
+- **`capabilities.pq`** in `hello` and `/api/v2/status`: the age recipient,
+  its Ed25519 signature by the node's libp2p identity key, and the API
+  certificate pin. The identity lives in `node_settings` and never leaves it.
+- **`load.wg_peers_pq`** in `heartbeat`: enabled peers whose PSK arrived sealed.
+- **Weekly recipient rotation.** The previous identity keeps opening PSKs sealed
+  to it for 24 hours, then is deleted. The node sends a fresh `hello` on the
+  open connection when it rotates.
+
+### Changed
+
+- **Node API TLS (closes F3).** `:9080` serves TLS 1.3 with a self-signed
+  certificate (`api_tls_cert_pem` / `api_tls_key_pem`, separate from Hysteria2)
+  to every non-loopback caller, on the same socket. Loopback callers, the
+  container healthcheck and `erebrus status`, keep plain HTTP. From the host, a
+  published Docker port arrives from the bridge address, so use
+  `curl -k https://127.0.0.1:9080/...` or `docker compose exec`. The local
+  dashboard is `https://<node>:9080/` and a remote Prometheus scraper needs
+  `scheme: https`.
+- Startup stops before gateway registration when the API certificate cannot
+  be loaded or created. New registrations default to HTTPS. The Docker
+  installer checks status from inside the running node container.
+- The `peers` table gains `psk_sealed`, added by an idempotent check at
+  startup because the SQL migrations re-run on every boot.
+
 ## Unreleased — zero-trust environment
 
 ### TL;DR

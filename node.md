@@ -28,7 +28,7 @@ Add `--drop` to run the optional Kubo/IPFS storage sidecar. `--no-drop` stops Dr
 
 | Port  | Proto     | Purpose                                     |
 | ----- | --------- | ------------------------------------------- |
-| 9080  | tcp       | REST API (`/api/v2`) + `/metrics`           |
+| 9080  | tcp       | REST API (`/api/v2`) + `/metrics`; TLS 1.3 except from loopback |
 | 51820 | udp       | WireGuard fast path                         |
 | 443   | tcp       | VLESS + REALITY stealth carrier (all nodes) |
 | 443   | udp       | Hysteria2 stealth carrier (all nodes)       |
@@ -127,23 +127,37 @@ Do not use `down -v`; it deletes persistent node and Kubo volumes.
 ## Verify
 
 ```bash
-# Carriers advertised
-curl -s http://127.0.0.1:9080/api/v2/status | jq '.protocols, .capabilities.stealth'
+# The API answers plain HTTP only to loopback callers inside the container.
+# From the host, a published port arrives from the Docker bridge address, so
+# it is TLS 1.3 with the node's self-signed certificate: use https and -k,
+# or run the request inside the container.
+curl -sk https://127.0.0.1:9080/api/v2/status | jq '.protocols, .capabilities.stealth'
 # → ["wireguard","vless-reality","hysteria2"]  and  true
+docker compose exec erebrus-node wget -qO- http://127.0.0.1:9080/api/v2/status | jq .status
+
+# Post-quantum capability: the API certificate pin and the sealed-PSK recipient
+curl -sk https://127.0.0.1:9080/api/v2/status | jq '.capabilities.pq | {v, api_tls_spki_sha256, recipient: (.psk_recipient // "" | .[0:16])}'
+# The pin must match the certificate the API presents:
+openssl s_client -connect 127.0.0.1:9080 </dev/null 2>/dev/null | openssl x509 -pubkey -noout | \
+  openssl pkey -pubin -outform der | sha256sum
 
 # Drop capability, service state, and optional readiness check
-curl -s http://127.0.0.1:9080/api/v2/status | \
+curl -sk https://127.0.0.1:9080/api/v2/status | \
   jq '.capabilities.drop, .capabilities.services.drop, (.readiness.checks[] | select(.id == "drop"))'
 
 # Provision a peer and inspect the unified credential bundle
 TOKEN=<NODE_API_TOKEN>
 PUB=$(wg genkey | wg pubkey)
-curl -s -X PUT http://127.0.0.1:9080/api/v2/peers/test \
+curl -sk -X PUT https://127.0.0.1:9080/api/v2/peers/test \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d "{\"name\":\"test\",\"wg_public_key\":\"$PUB\"}" | jq
 ```
 
 The bundle returns the WireGuard config plus `vless://` / `hysteria2://` share URIs and a ready sing-box client profile (WireGuard tunnelled through the carrier).
+
+A peer whose PSK arrived sealed (`wg_psk_sealed`) gets a bundle without the PSK and with `wireguard.psk_mode: "sealed"`: the client generated the PSK and already holds it. Peers created with `wg_preshared_key` or no PSK are unchanged.
+
+`/metrics` follows the same rule: a Prometheus scraper on another host needs `scheme: https` with `insecure_skip_verify: true`, or should compare the certificate against `capabilities.pq.api_tls_spki_sha256`.
 
 ## Troubleshooting
 

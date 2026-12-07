@@ -215,7 +215,7 @@ upload IDs, authorization values, private keys, or organization data.
 ```bash
 docker compose --env-file .env -f docker-compose.yml -f drop.yml ps
 docker compose --env-file .env -f docker-compose.yml -f drop.yml logs -f kubo
-curl -s http://127.0.0.1:9080/api/v2/status | \
+docker compose exec erebrus-node wget -qO- http://127.0.0.1:9080/api/v2/status | \
   jq '.capabilities.drop, .capabilities.services.drop, (.readiness.checks[] | select(.id == "drop"))'
 ```
 

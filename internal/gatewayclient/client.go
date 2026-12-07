@@ -50,8 +50,10 @@ type Client struct {
 
 	mu               sync.Mutex
 	writeMu          sync.Mutex
+	helloMu          sync.Mutex
 	heartbeatSec     int
 	heartbeatUpdates chan time.Duration
+	helloRequests    chan struct{}
 	onReconnect      func()
 	refreshToken     func(context.Context) (string, error)
 	connected        atomic.Bool
@@ -73,6 +75,7 @@ func New(gatewayURL, nodeID, nodeToken string, snap SnapshotProvider, cmds Comma
 		status:           status,
 		heartbeatSec:     defaultHeartbeatSec,
 		heartbeatUpdates: make(chan time.Duration, 1),
+		helloRequests:    make(chan struct{}, 1),
 		log:              slog.Default(),
 	}
 }
@@ -91,6 +94,17 @@ func (c *Client) SetOnReconnect(fn func()) { c.onReconnect = fn }
 // client can obtain a fresh control-plane PASETO before retrying.
 func (c *Client) SetTokenRefresher(fn func(context.Context) (string, error)) {
 	c.refreshToken = fn
+}
+
+// RequestHello asks the client to send a fresh hello on the open connection,
+// for example after the PQ recipient rotates. The gateway handles every hello
+// frame, so no reconnect is needed. Without a connection, the next session's
+// hello carries the change anyway.
+func (c *Client) RequestHello() {
+	select {
+	case c.helloRequests <- struct{}{}:
+	default: // one is already pending
+	}
 }
 
 // Connected reports whether the gateway WebSocket session is active.
@@ -184,6 +198,10 @@ func (c *Client) session(ctx context.Context) error {
 }
 
 func (c *Client) sendHello(ws *websocket.Conn) error {
+	// Build and write under one lock. A hello built before a recipient
+	// rotation must not be written after the hello that carries the new one.
+	c.helloMu.Lock()
+	defer c.helloMu.Unlock()
 	hello := c.snap.BuildHello(c.nodeID)
 	frame, err := wrap(TypeHello, hello)
 	if err != nil {
@@ -325,6 +343,10 @@ func (c *Client) writePump(ctx context.Context, ws *websocket.Conn) error {
 				return err
 			}
 			if err := c.writeMessage(ws, websocket.TextMessage, frame); err != nil {
+				return err
+			}
+		case <-c.helloRequests:
+			if err := c.sendHello(ws); err != nil {
 				return err
 			}
 		case <-registryTicker.C:

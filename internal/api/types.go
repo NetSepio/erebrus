@@ -30,7 +30,13 @@ type WireGuardBundle struct {
 	Endpoint        string `json:"endpoint"`
 	Address         string `json:"address"`
 	DNS             string `json:"dns"`
+	// PSKMode is "sealed" when the PSK was delivered sealed; the bundle then
+	// omits the PSK everywhere. Absent for other peers.
+	PSKMode string `json:"psk_mode,omitempty"`
 }
+
+// PSKModeSealed marks a peer whose PSK only the client and this node hold.
+const PSKModeSealed = "sealed"
 
 // PeerRequest is the body of PUT /api/v2/peers/{id}.
 type PeerRequest struct {
@@ -38,7 +44,10 @@ type PeerRequest struct {
 	Wallet         string `json:"wallet"`
 	WGPublicKey    string `json:"wg_public_key"`
 	WGPresharedKey string `json:"wg_preshared_key"`
-	ExpiresAt      int64  `json:"expires_at"`
+	// WGPSKSealed is an age file sealed to this node's PQ recipient, base64.
+	// Mutually exclusive with WGPresharedKey.
+	WGPSKSealed string `json:"wg_psk_sealed"`
+	ExpiresAt   int64  `json:"expires_at"`
 }
 
 // PeerInfo is the metadata-only listing item (no credentials).

@@ -9,6 +9,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// ErrInvalidPeer marks an upsert refused because of the request itself: a
+// field fails validation, or a sealed PSK does not open or does not match this
+// peer and node. Only these get 400. The gateway reads a 400 on a sealed
+// upsert as a refused PSK (PQ_UNAVAILABLE), so failures on the node, such as
+// a WireGuard sync or store error, must not be reported as 400.
+var ErrInvalidPeer = errors.New("invalid peer request")
+
 func (s *Server) handlePutPeer(c *gin.Context) {
 	id := c.Param("id")
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
@@ -27,14 +34,17 @@ func (s *Server) handlePutPeer(c *gin.Context) {
 	}
 	bundle, err := s.prov.UpsertPeer(c.Request.Context(), id, req)
 	if err != nil {
-		if errors.Is(err, store.ErrSubnetExhausted) {
-			c.JSON(http.StatusConflict, gin.H{"error": "address pool exhausted"})
-			return
-		}
-		// Bad WireGuard key is a client error; everything else is internal.
 		// Detail is logged, never returned, to avoid leaking internals.
-		slog.Warn("provision peer failed", "peer", id, "err", err)
-		c.JSON(http.StatusBadRequest, gin.H{"error": "could not provision peer"})
+		switch {
+		case errors.Is(err, store.ErrSubnetExhausted):
+			c.JSON(http.StatusConflict, gin.H{"error": "address pool exhausted"})
+		case errors.Is(err, ErrInvalidPeer):
+			slog.Warn("provision peer refused", "peer", id, "err", err)
+			c.JSON(http.StatusBadRequest, gin.H{"error": "could not provision peer"})
+		default:
+			slog.Error("provision peer failed", "peer", id, "err", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+		}
 		return
 	}
 	c.JSON(http.StatusOK, bundle)

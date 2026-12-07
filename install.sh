@@ -607,7 +607,6 @@ GATEWAY_AUTO_REGISTER=true
 P2P_LISTEN_PORT=${P2P_PORT}
 EREBRUS_NODE_REGISTRATION_TOKEN=${EREBRUS_NODE_REGISTRATION_TOKEN}
 WALLET_CHAIN=SOLANA
-API_PUBLIC_URL=http://${WG_ENDPOINT_HOST}:${HTTP_PORT}
 
 # WireGuard
 WG_CONF_DIR=/etc/wireguard
@@ -838,15 +837,17 @@ install_docker_mode() {
 # ---------------------------------------------------------------------------
 validate_and_summary() {
   info "Validating node…"
-  local out="" i
+  local out="" i container="erebrus-${PROFILE:-standard}"
   for i in $(seq 1 15); do
-    out="$(curl -fsS --max-time 4 "http://127.0.0.1:${HTTP_PORT}/api/v2/status" 2>/dev/null || true)"
-    [[ -n "$out" ]] && break
+    if out="$(run docker exec "$container" wget -q -T 4 -O - "http://127.0.0.1:${HTTP_PORT}/api/v2/status" 2>/dev/null)" && [[ -n "$out" ]]; then
+      break
+    fi
+    out=""
     sleep 2
   done
   echo
   if [[ -n "$out" ]]; then
-    ok "Node is up. Run: erebrus status (or curl /api/v2/status)"
+    ok "Node is up."
     echo "$out" | python3 -m json.tool 2>/dev/null || echo "$out"
     if [[ -n "${GATEWAY_URL:-}" ]]; then
       if curl -fsS --max-time 6 "${GATEWAY_URL%/}/healthz" >/dev/null 2>&1; then
@@ -862,12 +863,14 @@ validate_and_summary() {
 
   echo
   echo -e "${C_BOLD}${C_G}Erebrus node installed (profile=${PROFILE:-standard}, access=${EREBRUS_ACCESS}).${C_RESET}"
-  echo "  REST API : http://${WG_ENDPOINT_HOST}:${HTTP_PORT}/api/v2/status"
+  local api_host="$WG_ENDPOINT_HOST"
+  [[ "$api_host" == *:* && "$api_host" != \[*\] ]] && api_host="[$api_host]"
+  echo "  REST API : https://${api_host}:${HTTP_PORT}/api/v2/status"
   echo "  WireGuard: ${WG_ENDPOINT_HOST}:${WG_PORT}/udp"
   echo "  Stealth  : VLESS+REALITY :${STEALTH_TCP_PORT}/tcp · Hysteria2 :${STEALTH_UDP_PORT}/udp"
   echo "  P2P      : ${WG_ENDPOINT_HOST}:${P2P_PORT}/tcp"
   echo "  Node API key: ${NODE_API_TOKEN}"
-  echo "  Verify   : erebrus status"
+  echo "  Verify   : docker exec $container /app/erebrus status"
   if [[ "$DROP" == "true" ]]; then
     echo "  Drop     : ${DROP_STATE} (gateway-only file access; swarm ${DROP_SWARM_PORT}/tcp+udp)"
   else

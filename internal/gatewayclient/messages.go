@@ -57,6 +57,7 @@ type Spec struct {
 type Capabilities struct {
 	AccessMode string          `json:"access_mode,omitempty"` // private | public
 	Drop       *DropCapability `json:"drop,omitempty"`
+	PQ         *PQCapability   `json:"pq,omitempty"` // additive; absent on older nodes
 }
 
 // DropCapability advertises stable Drop feature flags.
@@ -64,6 +65,16 @@ type DropCapability struct {
 	Enabled              bool `json:"enabled"`
 	AcceptsPublicUploads bool `json:"accepts_public_uploads"`
 	WebUIAvailable       bool `json:"webui_available"`
+}
+
+// PQCapability advertises post-quantum PSK delivery and the node API
+// certificate pin (ws-protocol.md "Post-quantum PSK delivery"). The recipient
+// and its signature appear together or not at all; the pin may appear alone.
+type PQCapability struct {
+	V                int    `json:"v"`
+	PSKRecipient     string `json:"psk_recipient,omitempty"`
+	PSKRecipientSig  string `json:"psk_recipient_sig,omitempty"`
+	APITLSSPKISHA256 string `json:"api_tls_spki_sha256,omitempty"`
 }
 
 // Endpoints describes the connection endpoints clients dial.
@@ -111,13 +122,15 @@ type HelloAck struct {
 
 // Load is the node's coarse load snapshot.
 type Load struct {
-	WGPeersRegistered int     `json:"wg_peers_registered"`
-	WGPeersConnected  int     `json:"wg_peers_connected"`
-	ProxySessions     int     `json:"proxy_sessions"`
-	CPUPct            float64 `json:"cpu_pct"`
-	MemPct            float64 `json:"mem_pct"`
-	RxBytes           int64   `json:"rx_bytes"`
-	TxBytes           int64   `json:"tx_bytes"`
+	WGPeersRegistered int `json:"wg_peers_registered"`
+	WGPeersConnected  int `json:"wg_peers_connected"`
+	// Nil when the peer list could not be read. Zero is a real count.
+	WGPeersPQ     *int    `json:"wg_peers_pq,omitempty"`
+	ProxySessions int     `json:"proxy_sessions"`
+	CPUPct        float64 `json:"cpu_pct"`
+	MemPct        float64 `json:"mem_pct"`
+	RxBytes       int64   `json:"rx_bytes"`
+	TxBytes       int64   `json:"tx_bytes"`
 }
 
 // Speedtest is the node's most recent self-measured throughput.

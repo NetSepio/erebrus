@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/NetSepio/erebrus/internal/api"
+	"github.com/NetSepio/erebrus/internal/apitls"
 	"github.com/NetSepio/erebrus/internal/config"
 	dnspkg "github.com/NetSepio/erebrus/internal/dns"
 	"github.com/NetSepio/erebrus/internal/drop"
@@ -18,6 +20,7 @@ import (
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
 	"github.com/NetSepio/erebrus/internal/node"
 	"github.com/NetSepio/erebrus/internal/p2p"
+	"github.com/NetSepio/erebrus/internal/pq"
 	"github.com/NetSepio/erebrus/internal/readiness"
 	"github.com/NetSepio/erebrus/internal/registrar"
 	"github.com/NetSepio/erebrus/internal/serviceagent"
@@ -54,12 +57,24 @@ func Run(cfg *config.Config) error {
 		return fmt.Errorf("derive identity: %w", err)
 	}
 	slog.Info("node identity", "peer_id", peerID, "did", did, "node", cfg.NodeName)
+	// The same libp2p key signs the PQ recipient (capabilities.pq).
+	identityKey, err := p2p.DeriveIdentity(cfg.Mnemonic)
+	if err != nil {
+		return fmt.Errorf("derive identity: %w", err)
+	}
 
 	st, err := store.Open(cfg.DBPath())
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
 	defer st.Close()
+
+	// A missing pin makes the gateway treat this as a legacy node. Require
+	// the certificate before starting services or advertising capabilities.
+	apiCert, apiPin, err := apitls.LoadOrCreate(ctx, st, cfg.WGEndpointHost)
+	if err != nil {
+		return fmt.Errorf("initialize node API TLS: %w", err)
+	}
 
 	metrics := telemetry.NewMetrics()
 	dropService := drop.NewService(cfg, metrics)
@@ -155,10 +170,29 @@ func Run(cfg *config.Config) error {
 	agent := serviceagent.New(cfg)
 	agent.Start(ctx)
 
+	pqKeys, err := pq.Load(ctx, st)
+	if err != nil {
+		slog.Warn("PQ PSK delivery disabled", "err", err)
+		pqKeys = nil
+	}
+	pqAdvertiser := &pq.Advertiser{
+		Keys: pqKeys, Priv: identityKey, NodeID: peerID,
+		WGPublicKey: wgm.ServerPublicKey, SPKISHA256: apiPin,
+	}
+
 	svc := node.New(cfg, st, wgm, stealthMgr, metrics)
+	if pqKeys != nil {
+		svc.SetPQ(pqKeys, peerID)
+	}
 	apiServer := api.NewServer(cfg, svc, api.Identity{PeerID: peerID, DID: did})
 	apiServer.SetDropService(dropService)
 	apiServer.SetWireGuardPublicKeyProvider(wgm.ServerPublicKey)
+	apiServer.SetPQCapability(func() any {
+		if c := pqAdvertiser.Capability(); c != nil {
+			return c
+		}
+		return nil
+	})
 	svc.SetAPIStatusHook(apiServer.SetStatus)
 
 	var gwClient *gatewayclient.Client
@@ -220,6 +254,7 @@ func Run(cfg *config.Config) error {
 			speedtestCache := speedtest.NewCache()
 			speedtestCache.Start(ctx)
 			bridge := node.NewGatewayBridge(svc, peerID, did, nodeID, speedtestCache, agent, fwClient, dropService)
+			bridge.SetPQ(pqAdvertiser)
 			gwClient = gatewayclient.New(cfg.GatewayURL, nodeID, nodeToken, bridge, bridge, bridge.Status)
 			refreshKey := cfg.EffectiveNodeKey()
 			gwClient.SetTokenRefresher(func(ctx context.Context) (string, error) {
@@ -286,16 +321,35 @@ func Run(cfg *config.Config) error {
 	})
 	apiServer.SetServiceSnapshot(agent.Snapshot)
 
+	// Rotate the PQ identity weekly; a fresh hello carries the new recipient.
+	if pqKeys != nil {
+		go pqKeys.Run(ctx, time.Hour, func() {
+			if gwClient != nil {
+				gwClient.RequestHello()
+			}
+		})
+	}
+
 	srv := &http.Server{
 		Addr: fmt.Sprintf("%s:%s", cfg.BindAddr, cfg.HTTPPort), Handler: apiServer.Router(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
+		// Internet scanners fail TLS handshakes all day; keep them out of the
+		// default log level.
+		ErrorLog: slog.NewLogLogger(slog.Default().Handler(), slog.LevelDebug),
 	}
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", srv.Addr, err)
+	}
+	// One socket: loopback callers (healthcheck, `erebrus status`) stay on
+	// plain HTTP, every other connection is TLS 1.3.
+	ln = apitls.Split(ln, apitls.ServerConfig(apiCert))
 
 	go func() {
-		slog.Info("HTTP API listening", "addr", srv.Addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		slog.Info("node API listening with TLS for non-loopback connections", "addr", srv.Addr)
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			slog.Error("http server error", "err", err)
 			stop()
 		}

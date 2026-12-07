@@ -71,7 +71,6 @@ Severity: 🔴 high · 🟠 medium · 🟡 low. Only items that still need opera
 
 | #   | Severity | Finding                                                             | Action                                                                                                     |
 | --- | -------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| F3  | 🔴       | Node API + credential bundles served over plaintext HTTP            | Operator — TLS or firewall `:9080` to gateway only                                                         |
 | F5  | 🟠       | DNS sent to a third party (Cloudflare) by default                   | Operator: local resolver; roadmap: node-internal DNS                                                       |
 | F6  | 🟠       | Key material at rest unencrypted in SQLite / `config.env`           | Operator: FDE, access control; repo: `0600` perms                                                          |
 | F7  | 🟡       | `/metrics` and `/api/v2/stats` are public (coarse aggregates only)  | Operator: firewall scrapers if sensitive                                                                   |
@@ -79,13 +78,6 @@ Severity: 🔴 high · 🟠 medium · 🟡 low. Only items that still need opera
 | F10 | 🟡       | Shared node-wide carrier secret; partial rotation only              | Roadmap: full carrier-secret rotation command                                                              |
 | F11 | 🟡       | Hysteria2 self-signed cert + client `insecure`                      | Accepted — inner WG payload stays confidential                                                             |
 | F12 | 🔴       | Publishing Kubo admin RPC grants unauthenticated repository control | Compose keeps `5001` internal; raw Kubo `8080` is not host-published; operator must not add a host mapping |
-
-### F3 — Plaintext node API (OPERATOR — top priority)
-
-`:9080` is plain HTTP. The `NODE_API_TOKEN` and full credential bundles (client WG config, share URIs) traverse it in cleartext; an on-path attacker between gateway and node could steal the token (→ full peer control) or intercept bundles. **Mitigations:**
-
-* Terminate TLS in front of the node (Caddy/nginx/Cloudflare) **or**
-* restrict `:9080` to the gateway only (cloud firewall / private network / a management WireGuard link), never exposing it to the public internet. The installer's preflight opens `:9080`; production deployments should put it behind TLS or a firewall. _Roadmap: gateway↔node mTLS / PASETO-signed calls._
 
 ### F5 — DNS leakage (OPERATOR / ROADMAP)
 
@@ -119,6 +111,7 @@ Kubo RPC `5001` controls pins, configuration, and repository operations. The sup
 
 * **F1** — API auth no longer fails open when `NODE_API_TOKEN` is unset (release fails closed).
 * **F2** — Token compare uses `crypto/subtle.ConstantTimeCompare`.
+* **F3** — The node API on `:9080` is TLS 1.3 for every non-loopback caller, on the same socket; loopback (the container healthcheck and `erebrus status`) stays plain HTTP. The certificate is self-signed, separate from the Hysteria2 one, and stored under `api_tls_cert_pem` / `api_tls_key_pem`. The node advertises its SubjectPublicKeyInfo SHA-256 as `capabilities.pq.api_tls_spki_sha256` over the authenticated gateway WebSocket, and the gateway pins it instead of a CA chain and never follows a redirect. Plain HTTP from a non-loopback address is refused. Firewalling `:9080` to the gateway is still good hygiene. A reverse proxy that terminates TLS in front of the node would present a different key and fail the pin; pass TLS through instead.
 * **F4** — API errors are generic; detail logged server-side only.
 * **F9** — Stealth `direct` outbound pinned to `127.0.0.1:<wg-port>`; WG auth still required.
 * **Drop authorization** — every Drop route requires the node key plus a node-targeted PASETO with the route's exact purpose; debug mode does not bypass it.
@@ -129,7 +122,7 @@ Kubo RPC `5001` controls pins, configuration, and repository operations. The sup
 ## 4. Operator hardening checklist
 
 * [ ] Set a strong `NODE_API_TOKEN` (the installer generates 32 bytes) — never blank.
-* [ ] Do **not** expose `:9080` to the public internet: TLS-terminate it, or firewall it to the gateway only.
+* [ ] Prefer firewalling `:9080` to the gateway. It is TLS 1.3 with a pinned certificate, but has no rate limiting (F8). Do not put a TLS-terminating proxy in front of it; that breaks the gateway's pin.
 * [ ] Open only what's needed: `51820/udp`, `443/tcp`, `443/udp`, and Drop `4001/tcp+udp` when enabled.
 * [ ] Never publish Kubo admin RPC `5001` or the raw Kubo gateway `8080`; use the exact-purpose node proxy.
 * [ ] Keep `Gateway.ExposeRoutingAPI=false` and automatic Kubo GC enabled.

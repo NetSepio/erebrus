@@ -42,6 +42,9 @@ type Peer struct {
 	CreatedAt      int64
 	UpdatedAt      int64
 	ExpiresAt      int64
+	// PSKSealed is true when WGPresharedKey arrived as a sealed blob only this
+	// node could open. The PSK is then never returned to a caller.
+	PSKSealed bool
 }
 
 // Open opens (creating if necessary) the SQLite database at path and applies
@@ -94,6 +97,34 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migration %s: %w", name, err)
 		}
 	}
+	// The SQL files above run on every boot, so they must be idempotent and
+	// cannot carry a plain ALTER TABLE ... ADD COLUMN. Added columns go here.
+	return s.ensureColumn("peers", "psk_sealed", "INTEGER NOT NULL DEFAULT 0")
+}
+
+// ensureColumn adds a column unless the table already has it. table, column
+// and decl are constants from this package, never caller input.
+func (s *Store) ensureColumn(table, column, decl string) error {
+	rows, err := s.db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + decl); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
 	return nil
 }
 
@@ -127,6 +158,21 @@ func (s *Store) SetSettings(ctx context.Context, values map[string]string) error
 	defer tx.Rollback()
 	for key, value := range values {
 		if _, err := tx.ExecContext(ctx, upsertSetting, key, value); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteSettings removes settings. Missing keys are not an error.
+func (s *Store) DeleteSettings(ctx context.Context, keys ...string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, key := range keys {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM node_settings WHERE key = ?`, key); err != nil {
 			return err
 		}
 	}
@@ -207,13 +253,14 @@ func (s *Store) UpsertPeer(ctx context.Context, in *Peer, subnet string, gen Gen
 		existing.Wallet = in.Wallet
 		existing.WGPublicKey = in.WGPublicKey
 		existing.WGPresharedKey = in.WGPresharedKey
+		existing.PSKSealed = in.PSKSealed
 		existing.Enabled = in.Enabled
 		existing.ExpiresAt = in.ExpiresAt
 		existing.UpdatedAt = now
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE peers SET name=?, wallet=?, wg_public_key=?, wg_preshared_key=?,
+			`UPDATE peers SET name=?, wallet=?, wg_public_key=?, wg_preshared_key=?, psk_sealed=?,
 			 enabled=?, updated_at=?, expires_at=? WHERE id=?`,
-			existing.Name, existing.Wallet, existing.WGPublicKey, existing.WGPresharedKey,
+			existing.Name, existing.Wallet, existing.WGPublicKey, existing.WGPresharedKey, boolToInt(existing.PSKSealed),
 			boolToInt(existing.Enabled), existing.UpdatedAt, existing.ExpiresAt, existing.ID); err != nil {
 			return nil, err
 		}
@@ -235,6 +282,7 @@ func (s *Store) UpsertPeer(ctx context.Context, in *Peer, subnet string, gen Gen
 		WGPublicKey:    in.WGPublicKey,
 		WGAllowedIP:    allocated,
 		WGPresharedKey: in.WGPresharedKey,
+		PSKSealed:      in.PSKSealed,
 		ProxyUUID:      gen.ProxyUUID,
 		ProxyPassword:  gen.ProxyPassword,
 		Enabled:        in.Enabled,
@@ -243,10 +291,10 @@ func (s *Store) UpsertPeer(ctx context.Context, in *Peer, subnet string, gen Gen
 		ExpiresAt:      in.ExpiresAt,
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO peers(id,name,wallet,wg_public_key,wg_allowed_ip,wg_preshared_key,
+		`INSERT INTO peers(id,name,wallet,wg_public_key,wg_allowed_ip,wg_preshared_key,psk_sealed,
 		 proxy_uuid,proxy_password,enabled,created_at,updated_at,expires_at)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-		p.ID, p.Name, p.Wallet, p.WGPublicKey, p.WGAllowedIP, p.WGPresharedKey,
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		p.ID, p.Name, p.Wallet, p.WGPublicKey, p.WGAllowedIP, p.WGPresharedKey, boolToInt(p.PSKSealed),
 		p.ProxyUUID, p.ProxyPassword, boolToInt(p.Enabled), p.CreatedAt, p.UpdatedAt, p.ExpiresAt); err != nil {
 		return nil, err
 	}
@@ -262,7 +310,7 @@ type GeneratedCreds struct {
 	ProxyPassword string
 }
 
-const selectCols = `SELECT id,name,wallet,wg_public_key,wg_allowed_ip,wg_preshared_key,
+const selectCols = `SELECT id,name,wallet,wg_public_key,wg_allowed_ip,wg_preshared_key,psk_sealed,
  proxy_uuid,proxy_password,enabled,created_at,updated_at,expires_at FROM peers`
 
 type scanner interface {
@@ -271,13 +319,14 @@ type scanner interface {
 
 func scanPeer(sc scanner) (*Peer, error) {
 	var p Peer
-	var enabled int
-	err := sc.Scan(&p.ID, &p.Name, &p.Wallet, &p.WGPublicKey, &p.WGAllowedIP, &p.WGPresharedKey,
+	var enabled, sealed int
+	err := sc.Scan(&p.ID, &p.Name, &p.Wallet, &p.WGPublicKey, &p.WGAllowedIP, &p.WGPresharedKey, &sealed,
 		&p.ProxyUUID, &p.ProxyPassword, &enabled, &p.CreatedAt, &p.UpdatedAt, &p.ExpiresAt)
 	if err != nil {
 		return nil, err
 	}
 	p.Enabled = enabled != 0
+	p.PSKSealed = sealed != 0
 	return &p, nil
 }
 

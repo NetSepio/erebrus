@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"sync"
 	"time"
@@ -11,9 +12,11 @@ import (
 	droppkg "github.com/NetSepio/erebrus/internal/drop"
 	"github.com/NetSepio/erebrus/internal/firewall"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
+	"github.com/NetSepio/erebrus/internal/pq"
 	"github.com/NetSepio/erebrus/internal/registrar"
 	"github.com/NetSepio/erebrus/internal/serviceagent"
 	"github.com/NetSepio/erebrus/internal/speedtest"
+	"github.com/NetSepio/erebrus/internal/store"
 	"github.com/shirou/gopsutil/v3/cpu"
 	"github.com/shirou/gopsutil/v3/mem"
 )
@@ -28,6 +31,7 @@ type GatewayBridge struct {
 	agent     *serviceagent.Agent
 	fw        *firewall.Client
 	drop      *droppkg.Service
+	pq        *pq.Advertiser
 
 	mu     sync.RWMutex
 	status string
@@ -53,6 +57,21 @@ func NewGatewayBridge(svc *Service, peerID, did, nodeID string, speedtestCache *
 		drop:      dropService,
 		status:    "online",
 		lastUsage: map[string]usageCounters{},
+	}
+}
+
+// SetPQ sets the source of capabilities.pq for hello. nil sends none.
+func (g *GatewayBridge) SetPQ(a *pq.Advertiser) { g.pq = a }
+
+// pqCapability maps the node's PQ capability onto the wire struct.
+func (g *GatewayBridge) pqCapability() *gatewayclient.PQCapability {
+	c := g.pq.Capability()
+	if c == nil {
+		return nil
+	}
+	return &gatewayclient.PQCapability{
+		V: c.V, PSKRecipient: c.PSKRecipient, PSKRecipientSig: c.PSKRecipientSig,
+		APITLSSPKISHA256: c.APITLSSPKISHA256,
 	}
 }
 
@@ -117,6 +136,7 @@ func (g *GatewayBridge) BuildHello(_ string) gatewayclient.Hello {
 		Capabilities: gatewayclient.Capabilities{
 			AccessMode: cfg.Mode.GatewayAccessMode(),
 			Drop:       g.dropCapability(),
+			PQ:         g.pqCapability(),
 		},
 		Endpoints:         eps,
 		DeploymentProfile: cfg.ErebrusProfile,
@@ -126,7 +146,15 @@ func (g *GatewayBridge) BuildHello(_ string) gatewayclient.Hello {
 
 func (g *GatewayBridge) BuildHeartbeat(status string) gatewayclient.Heartbeat {
 	live := g.svc.wg.Stats()
-	peers, _ := g.svc.st.ListPeers(context.Background())
+	peers, peersErr := g.svc.st.ListPeers(context.Background())
+	var pqPeers *int
+	if peersErr != nil {
+		slog.Warn("peer list unavailable; omitting wg_peers_pq", "err", peersErr)
+		peers = nil
+	} else {
+		n := countSealedPeers(peers, time.Now())
+		pqPeers = &n
+	}
 	versions := map[string]string{
 		"node":    g.svc.cfg.Version,
 		"singbox": "1.11.15",
@@ -149,6 +177,7 @@ func (g *GatewayBridge) BuildHeartbeat(status string) gatewayclient.Heartbeat {
 		Load: gatewayclient.Load{
 			WGPeersRegistered: len(peers),
 			WGPeersConnected:  live.Connected,
+			WGPeersPQ:         pqPeers,
 			ProxySessions:     0,
 			CPUPct:            g.cpuUsedPct(),
 			MemPct:            memUsedPct(),
@@ -160,6 +189,17 @@ func (g *GatewayBridge) BuildHeartbeat(status string) gatewayclient.Heartbeat {
 		Services:  g.serviceSnapshot(),
 		Drop:      dropStatus,
 	}
+}
+
+// countSealedPeers counts enabled, unexpired peers whose PSK arrived sealed.
+func countSealedPeers(peers []*store.Peer, now time.Time) int {
+	n := 0
+	for _, p := range peers {
+		if p.PSKSealed && p.Enabled && (p.ExpiresAt == 0 || p.ExpiresAt > now.Unix()) {
+			n++
+		}
+	}
+	return n
 }
 
 func (g *GatewayBridge) serviceSnapshot() map[string]string {
