@@ -26,7 +26,7 @@ func serve(t *testing.T, plain func(net.Addr) bool) (addr, pin string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	cert, pin, err := LoadOrCreate(context.Background(), st)
+	cert, pin, err := LoadOrCreate(context.Background(), st, "node.example")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,11 +127,11 @@ func TestCertificatePersists(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	_, first, err := LoadOrCreate(ctx, st)
+	_, first, err := LoadOrCreate(ctx, st, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, again, err := LoadOrCreate(ctx, st)
+	_, again, err := LoadOrCreate(ctx, st, "")
 	if err != nil || again != first {
 		t.Fatalf("pin changed: %s != %s (%v)", again, first, err)
 	}

@@ -236,3 +236,18 @@ func TestLoadAPIBindOverride(t *testing.T) {
 		t.Fatalf("bind addr = %q, want 127.0.0.1 from API_BIND_ADDR", c.BindAddr)
 	}
 }
+
+func TestPublicAPIBaseURL(t *testing.T) {
+	cfg := Config{WGEndpointHost: "node.example.org", HTTPPort: "19080"}
+	if got := cfg.PublicAPIBaseURL(); got != "https://node.example.org:19080" {
+		t.Fatalf("default provisioning URL = %q", got)
+	}
+	cfg.WGEndpointHost = "2001:db8::1"
+	if got := cfg.PublicAPIBaseURL(); got != "https://[2001:db8::1]:19080" {
+		t.Fatalf("IPv6 provisioning URL = %q", got)
+	}
+	cfg.APIPublicURL = "https://control.example.org/"
+	if got := cfg.PublicAPIBaseURL(); got != "https://control.example.org" {
+		t.Fatalf("explicit provisioning URL = %q", got)
+	}
+}

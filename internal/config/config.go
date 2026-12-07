@@ -327,7 +327,7 @@ func (c *Config) PublicAPIBaseURL() string {
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	return fmt.Sprintf("http://%s:%s", host, c.HTTPPort)
+	return "https://" + net.JoinHostPort(strings.Trim(host, "[]"), c.HTTPPort)
 }
 
 // GatewayEnabled reports whether the node should connect to the gateway control plane.

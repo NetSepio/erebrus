@@ -44,7 +44,7 @@ API; admin RPC `5001` and the raw Kubo gateway `8080` remain private.
 ## Verify
 
 ```bash
-curl -s http://127.0.0.1:9080/api/v2/status | jq '.readiness'
+docker compose exec erebrus-node wget -qO- http://127.0.0.1:9080/api/v2/status | jq '.readiness'
 ```
 
 Back up your **node identity** (12-word phrase) from installer output — it is never shown again in status.

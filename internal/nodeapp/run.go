@@ -69,6 +69,13 @@ func Run(cfg *config.Config) error {
 	}
 	defer st.Close()
 
+	// A missing pin makes the gateway treat this as a legacy node. Require
+	// the certificate before starting services or advertising capabilities.
+	apiCert, apiPin, err := apitls.LoadOrCreate(ctx, st, cfg.WGEndpointHost)
+	if err != nil {
+		return fmt.Errorf("initialize node API TLS: %w", err)
+	}
+
 	metrics := telemetry.NewMetrics()
 	dropService := drop.NewService(cfg, metrics)
 	if err := dropService.Start(ctx); err != nil {
@@ -163,14 +170,6 @@ func Run(cfg *config.Config) error {
 	agent := serviceagent.New(cfg)
 	agent.Start(ctx)
 
-	// Node API TLS (F3) and post-quantum PSK delivery. Either can fail on its
-	// own without taking the VPN down: no certificate means no pin and plain
-	// HTTP, no keyring means no recipient and no sealed PSKs.
-	apiCert, apiPin, apiTLSErr := apitls.LoadOrCreate(ctx, st)
-	if apiTLSErr != nil {
-		slog.Error("node API TLS unavailable; serving plain HTTP", "err", apiTLSErr)
-		apiPin = ""
-	}
 	pqKeys, err := pq.Load(ctx, st)
 	if err != nil {
 		slog.Warn("PQ PSK delivery disabled", "err", err)
@@ -346,13 +345,10 @@ func Run(cfg *config.Config) error {
 	}
 	// One socket: loopback callers (healthcheck, `erebrus status`) stay on
 	// plain HTTP, every other connection is TLS 1.3.
-	tlsOn := apiTLSErr == nil
-	if tlsOn {
-		ln = apitls.Split(ln, apitls.ServerConfig(apiCert))
-	}
+	ln = apitls.Split(ln, apitls.ServerConfig(apiCert))
 
 	go func() {
-		slog.Info("HTTP API listening", "addr", srv.Addr, "tls_for_non_loopback", tlsOn)
+		slog.Info("node API listening with TLS for non-loopback connections", "addr", srv.Addr)
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			slog.Error("http server error", "err", err)
 			stop()

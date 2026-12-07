@@ -122,14 +122,15 @@ type HelloAck struct {
 
 // Load is the node's coarse load snapshot.
 type Load struct {
-	WGPeersRegistered int     `json:"wg_peers_registered"`
-	WGPeersConnected  int     `json:"wg_peers_connected"`
-	WGPeersPQ         int     `json:"wg_peers_pq"` // enabled peers whose PSK arrived sealed
-	ProxySessions     int     `json:"proxy_sessions"`
-	CPUPct            float64 `json:"cpu_pct"`
-	MemPct            float64 `json:"mem_pct"`
-	RxBytes           int64   `json:"rx_bytes"`
-	TxBytes           int64   `json:"tx_bytes"`
+	WGPeersRegistered int `json:"wg_peers_registered"`
+	WGPeersConnected  int `json:"wg_peers_connected"`
+	// Nil when the peer list could not be read. Zero is a real count.
+	WGPeersPQ     *int    `json:"wg_peers_pq,omitempty"`
+	ProxySessions int     `json:"proxy_sessions"`
+	CPUPct        float64 `json:"cpu_pct"`
+	MemPct        float64 `json:"mem_pct"`
+	RxBytes       int64   `json:"rx_bytes"`
+	TxBytes       int64   `json:"tx_bytes"`
 }
 
 // Speedtest is the node's most recent self-measured throughput.

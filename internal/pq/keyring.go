@@ -120,13 +120,24 @@ func (k *Keyring) Recipient() string {
 	return k.current.Recipient().String()
 }
 
+// A sealed PSK must be addressed only to this node. age normally accepts a
+// file when any of its recipient stanzas can be opened by an identity.
+type soleRecipient struct{ *age.HybridIdentity }
+
+func (id soleRecipient) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
+	if len(stanzas) != 1 {
+		return nil, ErrSealedRecipient
+	}
+	return id.HybridIdentity.Unwrap(stanzas)
+}
+
 // identities returns the identities that may open a sealed PSK right now.
 func (k *Keyring) identities() []age.Identity {
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	ids := []age.Identity{k.current}
+	ids := []age.Identity{soleRecipient{k.current}}
 	if k.previous != nil && k.now().Before(k.previousUntil) {
-		ids = append(ids, k.previous)
+		ids = append(ids, soleRecipient{k.previous})
 	}
 	return ids
 }

@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"time"
 )
 
@@ -65,10 +66,22 @@ func GenerateSelfSigned(commonName string, dnsNames ...string) (certPEM, keyPEM 
 	if err != nil {
 		return "", "", err
 	}
+	var dns []string
+	var ips []net.IP
+	for _, name := range dnsNames {
+		if ip := net.ParseIP(name); ip != nil {
+			ips = append(ips, ip)
+			continue
+		}
+		if name != "" {
+			dns = append(dns, name)
+		}
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: commonName},
-		DNSNames:              dnsNames,
+		DNSNames:              dns,
+		IPAddresses:           ips,
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(10 * 365 * 24 * time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,

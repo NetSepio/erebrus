@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"time"
 
 	"filippo.io/age"
@@ -40,15 +41,51 @@ type Binding struct {
 	NodeID            string
 }
 
-// sealedPayload is the plaintext inside the age file (contract C2). Pointers
-// tell a missing field from a zero one.
+// sealedPayload is the plaintext inside the age file (contract C2).
 type sealedPayload struct {
-	V                 *int    `json:"v"`
-	PSK               *string `json:"psk"`
-	ClientWGPublicKey *string `json:"client_wg_public_key"`
-	NodeWGPublicKey   *string `json:"node_wg_public_key"`
-	NodeID            *string `json:"node_id"`
-	Exp               *int64  `json:"exp"`
+	V                 int
+	PSK               string
+	ClientWGPublicKey string
+	NodeWGPublicKey   string
+	NodeID            string
+	Exp               int64
+}
+
+// Decode each required field by its exact name, once. Go's struct decoder
+// also matches case-insensitively and accepts duplicate members.
+func decodePayload(plain []byte) (*sealedPayload, error) {
+	var p sealedPayload
+	fields := map[string]any{
+		"v":                    &p.V,
+		"psk":                  &p.PSK,
+		"exp":                  &p.Exp,
+		"node_id":              &p.NodeID,
+		"client_wg_public_key": &p.ClientWGPublicKey,
+		"node_wg_public_key":   &p.NodeWGPublicKey,
+	}
+	dec := json.NewDecoder(bytes.NewReader(plain))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, ErrSealedPayload
+	}
+	for dec.More() {
+		tok, err := dec.Token()
+		name, ok := tok.(string)
+		dest := fields[name]
+		if err != nil || !ok || dest == nil {
+			return nil, ErrSealedPayload
+		}
+		if err := dec.Decode(dest); err != nil {
+			return nil, ErrSealedPayload
+		}
+		delete(fields, name)
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') || len(fields) != 0 {
+		return nil, ErrSealedPayload
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, ErrSealedPayload
+	}
+	return &p, nil
 }
 
 // OpenPSK decrypts a sealed PSK with the current identity, or the previous one
@@ -58,7 +95,7 @@ func (k *Keyring) OpenPSK(sealed string, b Binding) (string, error) {
 	if sealed == "" || len(sealed) > MaxSealedLen {
 		return "", ErrSealedSize
 	}
-	raw, err := base64.StdEncoding.Strict().DecodeString(sealed)
+	raw, err := decodeBase64(sealed)
 	if err != nil {
 		return "", ErrSealedEncoding
 	}
@@ -74,38 +111,39 @@ func (k *Keyring) OpenPSK(sealed string, b Binding) (string, error) {
 	if len(plain) > maxPlaintext {
 		return "", ErrSealedSize
 	}
-	var p sealedPayload
-	dec := json.NewDecoder(bytes.NewReader(plain))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&p); err != nil {
+	p, err := decodePayload(plain)
+	if err != nil || p.V != 1 {
 		return "", ErrSealedPayload
 	}
-	if _, err := dec.Token(); err != io.EOF {
-		return "", ErrSealedPayload // trailing data after the object
-	}
-	if p.V == nil || *p.V != 1 || p.PSK == nil || p.ClientWGPublicKey == nil ||
-		p.NodeWGPublicKey == nil || p.NodeID == nil || p.Exp == nil {
+	psk, err := decodeBase64(p.PSK)
+	// WireGuard treats a zero key as a request to clear the PSK.
+	var zero [32]byte
+	if err != nil || len(psk) != len(zero) || subtle.ConstantTimeCompare(psk, zero[:]) == 1 {
 		return "", ErrSealedPayload
 	}
-	psk, err := base64.StdEncoding.Strict().DecodeString(*p.PSK)
-	if err != nil || len(psk) != 32 {
-		return "", ErrSealedPayload
-	}
-	if !sameKey(*p.ClientWGPublicKey, b.ClientWGPublicKey) ||
-		!sameKey(*p.NodeWGPublicKey, b.NodeWGPublicKey) ||
-		b.NodeID == "" || *p.NodeID != b.NodeID {
+	if !sameKey(p.ClientWGPublicKey, b.ClientWGPublicKey) ||
+		!sameKey(p.NodeWGPublicKey, b.NodeWGPublicKey) ||
+		b.NodeID == "" || p.NodeID != b.NodeID {
 		return "", ErrSealedBinding
 	}
 	now := k.now().Unix()
-	if *p.Exp <= now || *p.Exp > now+int64(MaxExpAhead/time.Second) {
+	if p.Exp <= now || p.Exp > now+int64(MaxExpAhead/time.Second) {
 		return "", ErrSealedExpiry
 	}
-	return base64.StdEncoding.EncodeToString(psk), nil
+	return p.PSK, nil
 }
 
 // sameKey compares two base64 WireGuard keys by their 32 decoded bytes.
 func sameKey(a, b string) bool {
-	ka, errA := base64.StdEncoding.Strict().DecodeString(a)
-	kb, errB := base64.StdEncoding.Strict().DecodeString(b)
+	ka, errA := decodeBase64(a)
+	kb, errB := decodeBase64(b)
 	return errA == nil && errB == nil && len(ka) == 32 && subtle.ConstantTimeCompare(ka, kb) == 1
+}
+
+func decodeBase64(value string) ([]byte, error) {
+	// Strict otherwise still ignores embedded newlines.
+	if strings.ContainsAny(value, "\r\n") {
+		return nil, ErrSealedEncoding
+	}
+	return base64.StdEncoding.Strict().DecodeString(value)
 }

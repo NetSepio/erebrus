@@ -50,7 +50,8 @@ func TestPQFieldsOnTheWire(t *testing.T) {
 		t.Fatalf("capability without PQ = %s", b)
 	}
 
-	hb, _ := json.Marshal(Heartbeat{Load: Load{WGPeersPQ: 3}})
+	pqPeers := 3
+	hb, _ := json.Marshal(Heartbeat{Load: Load{WGPeersPQ: &pqPeers}})
 	if !strings.Contains(string(hb), `"wg_peers_pq":3`) {
 		t.Fatalf("heartbeat = %s", hb)
 	}

@@ -15,6 +15,11 @@ calls a node over HTTPS only when the node advertises
 so it is safe to deploy against today's fleet. Its Drop client must take the
 same pinned path before Drop nodes upgrade.
 
+Merging to `main` publishes the node's `latest` image. Deploy the gateway
+before merging the node. Before rolling a node back to a pre-PQ binary,
+deprovision its sealed peers while the PQ-aware node is running. Older
+binaries read their stored PSKs as legacy keys and return them in credentials.
+
 ### Added
 
 - **Sealed WireGuard PSKs.** `PUT /api/v2/peers/{id}` accepts `wg_psk_sealed`,
@@ -44,6 +49,9 @@ same pinned path before Drop nodes upgrade.
   `curl -k https://127.0.0.1:9080/...` or `docker compose exec`. The local
   dashboard is `https://<node>:9080/` and a remote Prometheus scraper needs
   `scheme: https`.
+- Startup stops before gateway registration when the API certificate cannot
+  be loaded or created. New registrations default to HTTPS. The Docker
+  installer checks status from inside the running node container.
 - The `peers` table gains `psk_sealed`, added by an idempotent check at
   startup because the SQL migrations re-run on every boot.
 

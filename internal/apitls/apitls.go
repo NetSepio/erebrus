@@ -14,6 +14,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"strings"
 
 	"github.com/NetSepio/erebrus/internal/stealth"
 )
@@ -34,7 +35,11 @@ type Settings interface {
 
 // LoadOrCreate returns the API certificate, creating and persisting it on
 // first use, and the lowercase hex SHA-256 of its SubjectPublicKeyInfo.
-func LoadOrCreate(ctx context.Context, st Settings) (tls.Certificate, string, error) {
+// host, when set, is a DNS name or IP placed on the certificate so operators
+// connecting to that address do not also fail hostname checks. The gateway
+// pins the SPKI and does not rely on the name. An existing certificate is
+// left as stored.
+func LoadOrCreate(ctx context.Context, st Settings, host string) (tls.Certificate, string, error) {
 	certPEM, err := st.GetSetting(ctx, keyCert)
 	if err != nil {
 		return tls.Certificate{}, "", err
@@ -44,7 +49,7 @@ func LoadOrCreate(ctx context.Context, st Settings) (tls.Certificate, string, er
 		return tls.Certificate{}, "", err
 	}
 	if certPEM == "" || keyPEM == "" {
-		if certPEM, keyPEM, err = stealth.GenerateSelfSigned(commonName); err != nil {
+		if certPEM, keyPEM, err = stealth.GenerateSelfSigned(commonName, certificateNames(host)...); err != nil {
 			return tls.Certificate{}, "", err
 		}
 		if err := st.SetSettings(ctx, map[string]string{keyCert: certPEM, keyKey: keyPEM}); err != nil {
@@ -61,6 +66,14 @@ func LoadOrCreate(ctx context.Context, st Settings) (tls.Certificate, string, er
 		}
 	}
 	return cert, SPKISHA256(cert.Leaf), nil
+}
+
+func certificateNames(host string) []string {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return nil
+	}
+	return []string{host}
 }
 
 // SPKISHA256 is the pin: lowercase hex SHA-256 of the certificate's

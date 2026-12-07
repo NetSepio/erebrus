@@ -22,7 +22,9 @@ servers:
   - url: https://{host}:9080
     variables:
       host:
-        default: localhost
+        default: node.example.org
+  - url: http://127.0.0.1:9080
+    description: Loopback inside the node's network namespace
 security:
   - paseto: []
 paths:
@@ -324,7 +326,7 @@ components:
       required: [v]
       properties:
         v: { type: integer, enum: [1] }
-        psk_recipient: { type: string, description: age hybrid recipient (ML-KEM-768 + X25519), "age1pq1..." }
+        psk_recipient: { type: string, description: 'age hybrid recipient (ML-KEM-768 + X25519), beginning with age1pq1' }
         psk_recipient_sig:
           type: string
           description: |

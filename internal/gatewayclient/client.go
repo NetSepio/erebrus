@@ -50,6 +50,7 @@ type Client struct {
 
 	mu               sync.Mutex
 	writeMu          sync.Mutex
+	helloMu          sync.Mutex
 	heartbeatSec     int
 	heartbeatUpdates chan time.Duration
 	helloRequests    chan struct{}
@@ -197,6 +198,10 @@ func (c *Client) session(ctx context.Context) error {
 }
 
 func (c *Client) sendHello(ws *websocket.Conn) error {
+	// Build and write under one lock. A hello built before a recipient
+	// rotation must not be written after the hello that carries the new one.
+	c.helloMu.Lock()
+	defer c.helloMu.Unlock()
 	hello := c.snap.BuildHello(c.nodeID)
 	frame, err := wrap(TypeHello, hello)
 	if err != nil {

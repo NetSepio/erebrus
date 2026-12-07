@@ -393,7 +393,7 @@ func TestHelloAndHeartbeatCarryPQ(t *testing.T) {
 	if _, err := f.svc.UpsertPeer(ctx, "plain-1", api.PeerRequest{Name: "b", WGPublicKey: newKey(t)}); err != nil {
 		t.Fatal(err)
 	}
-	if hb := bridge.BuildHeartbeat("online"); hb.Load.WGPeersPQ != 1 || hb.Load.WGPeersRegistered != 2 {
+	if hb := bridge.BuildHeartbeat("online"); hb.Load.WGPeersPQ == nil || *hb.Load.WGPeersPQ != 1 || hb.Load.WGPeersRegistered != 2 {
 		t.Fatalf("heartbeat load = %+v", hb.Load)
 	}
 }

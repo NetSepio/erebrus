@@ -202,13 +202,17 @@ func TestOpenPSK(t *testing.T) {
 		{"expired", seal(t, k.Recipient(), with(func(p *payload) { p.Exp = clk.t.Unix() })), ErrSealedExpiry},
 		{"far future exp", seal(t, k.Recipient(), with(func(p *payload) { p.Exp = clk.t.Unix() + 601 })), ErrSealedExpiry},
 		{"short psk", seal(t, k.Recipient(), with(func(p *payload) { p.PSK = base64.StdEncoding.EncodeToString(make([]byte, 16)) })), ErrSealedPayload},
+		{"zero psk", seal(t, k.Recipient(), with(func(p *payload) { p.PSK = base64.StdEncoding.EncodeToString(make([]byte, 32)) })), ErrSealedPayload},
 		{"version 2", seal(t, k.Recipient(), with(func(p *payload) { p.V = 2 })), ErrSealedPayload},
 		{"trailing data", seal(t, k.Recipient(), append(mustJSON(t, good), []byte(`{}`)...)), ErrSealedPayload},
 		{"unknown field", seal(t, k.Recipient(), []byte(strings.Replace(string(mustJSON(t, good)), `{`, `{"extra":1,`, 1))), ErrSealedPayload},
+		{"duplicate field", seal(t, k.Recipient(), []byte(strings.Replace(string(mustJSON(t, good)), `{`, `{"v":1,`, 1))), ErrSealedPayload},
+		{"wrong field case", seal(t, k.Recipient(), []byte(strings.Replace(string(mustJSON(t, good)), `"psk"`, `"PSK"`, 1))), ErrSealedPayload},
 		{"missing field", seal(t, k.Recipient(), []byte(strings.Replace(string(mustJSON(t, good)), `"v":1,`, ``, 1))), ErrSealedPayload},
 		{"oversize plaintext", seal(t, k.Recipient(), append(mustJSON(t, good), bytes.Repeat([]byte(" "), maxPlaintext)...)), ErrSealedSize},
 		{"oversize blob", strings.Repeat("A", MaxSealedLen+4), ErrSealedSize},
 		{"not base64", "not base64!", ErrSealedEncoding},
+		{"noncanonical base64", valid + "\n", ErrSealedEncoding},
 		{"empty", "", ErrSealedSize},
 	}
 	for _, tc := range cases {
@@ -228,6 +232,20 @@ func TestOpenPSK(t *testing.T) {
 		if strings.Contains(e.Error(), psk) {
 			t.Fatal("error contains the PSK")
 		}
+	}
+}
+
+func TestSoleRecipientRejectsAdditionalStanzas(t *testing.T) {
+	id, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stanzas, err := id.Recipient().Wrap(make([]byte, 16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (soleRecipient{id}).Unwrap(append(stanzas, &age.Stanza{})); !errors.Is(err, ErrSealedRecipient) {
+		t.Fatalf("additional stanza: got %v, want ErrSealedRecipient", err)
 	}
 }
 

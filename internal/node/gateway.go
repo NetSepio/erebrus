@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"sync"
 	"time"
@@ -145,7 +146,15 @@ func (g *GatewayBridge) BuildHello(_ string) gatewayclient.Hello {
 
 func (g *GatewayBridge) BuildHeartbeat(status string) gatewayclient.Heartbeat {
 	live := g.svc.wg.Stats()
-	peers, _ := g.svc.st.ListPeers(context.Background())
+	peers, peersErr := g.svc.st.ListPeers(context.Background())
+	var pqPeers *int
+	if peersErr != nil {
+		slog.Warn("peer list unavailable; omitting wg_peers_pq", "err", peersErr)
+		peers = nil
+	} else {
+		n := countSealedPeers(peers, time.Now())
+		pqPeers = &n
+	}
 	versions := map[string]string{
 		"node":    g.svc.cfg.Version,
 		"singbox": "1.11.15",
@@ -168,7 +177,7 @@ func (g *GatewayBridge) BuildHeartbeat(status string) gatewayclient.Heartbeat {
 		Load: gatewayclient.Load{
 			WGPeersRegistered: len(peers),
 			WGPeersConnected:  live.Connected,
-			WGPeersPQ:         countSealedPeers(peers, time.Now()),
+			WGPeersPQ:         pqPeers,
 			ProxySessions:     0,
 			CPUPct:            g.cpuUsedPct(),
 			MemPct:            memUsedPct(),
