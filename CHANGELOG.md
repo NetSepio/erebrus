@@ -2,6 +2,31 @@
 
 Dates are the day the work landed on `main`.
 
+## Unreleased — two-setting nodes and trust-boundary fixes
+
+A node now needs only `MNEMONIC` and `EREBRUS_NODE_REGISTRATION_TOKEN`. It asks the gateway for its public address and location, picks the NAT uplink from the default route, sizes a tunnel subnet that does not overlap the host's routes, and logs each derived value with its source. `/api/v2/status` lists them under `derived`.
+
+### Upgrading an existing node
+
+- Existing `.env` files keep working. Settings you set still win over derived ones.
+- Remove `WG_NAT_IFACE=eth0` if the host's uplink is not `eth0`; the node ignores the old installer's `eth0` when the default route uses another interface, and warns about any other value that is not the default-route interface.
+- `WG_POST_UP`/`WG_POST_DOWN` copied from the old template are ignored with a warning and replaced by derived rules that insert FORWARD rules ahead of host firewalls. Custom hooks still win; the node warns when they lack a MASQUERADE rule.
+- The node refuses to start when `WG_IPv4_SUBNET` or `WG_IPv6_SUBNET` overlaps a host route. An old `10.0.0.1/16` subnet can hit this on cloud hosts; remove the setting to let the node choose.
+- libp2p/DHT is off by default (`P2P_ENABLED=true` turns it on). Compose no longer publishes `9002/tcp`; add it in an override file if you enable it. The PeerID is unchanged.
+- Hysteria2 Salamander obfuscation is on by default with a generated password. Clients refetch credentials to pick it up; `HYSTERIA2_OBFS_PASSWORD=off` keeps the old behaviour.
+- `/metrics` answers loopback only. `/healthz` returns `503` while WireGuard is down.
+- Unset `EREBRUS_ACCESS` lets the registration token decide. Drop public uploads need `EREBRUS_ACCESS=public` and the Drop WebUI needs `EREBRUS_ACCESS=private` set explicitly.
+- Boolean settings accept true/false, yes/no, on/off and 1/0; any other value stops the node with an error naming the setting.
+- Upgrade with `docker compose pull && docker compose up -d`. Images are multi-arch (amd64, arm64) and carry version tags.
+
+### Changed
+
+- Re-running the installer keeps `.env`: it replaces or appends only the settings given on that run and saves the previous file as `.env.bak`.
+- Gateway call tokens must carry an expiry no more than five minutes ahead. `GATEWAY_PUBLIC_KEY` pins the signing key, accepts a comma-separated list, and wins over the stored key; `GATEWAY_NEXT_PUBLIC_KEY` adds a rotation key.
+- `resync_peers` requires an explicit `peer_ids` list; an empty list removes all peers only with `confirm_empty: true`. Gateway probe peers (`probe-*`) never count as clients. [Protocol v2.1](ws-protocol.md)
+- A reused WireGuard key moves its row to the new peer id; expired addresses are reclaimed when the pool is full; deleted rows are overwritten on disk.
+- A drained node stays drained after a restart. Registration and the control channel start in the background, retry with backoff, and no longer delay the API or WireGuard.
+
 ## 2026-12-07 — post-quantum-ready WireGuard nodes
 
 Clients can now deliver a WireGuard preshared key that only the selected node can open. Compatible clients keep their own copy. The gateway forwards the encrypted request and the node confirms installation without returning the key. [How post-quantum protection works](post-quantum.md)

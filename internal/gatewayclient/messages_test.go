@@ -2,6 +2,8 @@ package gatewayclient
 
 import (
 	"encoding/json"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -131,5 +133,81 @@ func TestDropCapabilityRoundTrip(t *testing.T) {
 		!got.Capabilities.Drop.AcceptsPublicUploads ||
 		got.Capabilities.Drop.WebUIAvailable {
 		t.Fatalf("drop capability = %+v", got.Capabilities.Drop)
+	}
+}
+
+// v2.1 canonical examples, as written in ws-protocol.md.
+const (
+	canonicalHelloAckV21 = `{"type":"hello_ack","data":{"heartbeat_interval_sec":30,"observed_ip":"203.0.113.5","country":"IS","city":"Reykjavik"}}`
+	canonicalProbeResult = `{"type":"probe_result","data":{"ok":false,"error":"no_egress","checked_at":"2026-12-17T10:00:00Z","protocols":{"wireguard":"ok","vless-reality":"ok","hysteria2":"unreachable"}}}`
+	canonicalResyncArgs  = `{"peer_ids":[],"confirm_empty":true}`
+	canonicalHelloV21    = `{"type":"hello","data":{"node_id":"12D3KooWQYhTNQdmr3ArTeo5gCtJ8m1bbb73Bb4Q4xxK9zMrf1nK","version":"2.1.0",` +
+		`"identity":{"peer_id":"12D3KooWQYhTNQdmr3ArTeo5gCtJ8m1bbb73Bb4Q4xxK9zMrf1nK"},"spec":{"region":"","ip":"203.0.113.5"},` +
+		`"capabilities":{"services":{"vpn":"degraded"}},"endpoints":{"wireguard":{"port":51820}},"services":{"vpn":"degraded"}}}`
+)
+
+func TestParseV21Messages(t *testing.T) {
+	var env Envelope
+	if err := json.Unmarshal([]byte(canonicalHelloAckV21), &env); err != nil || env.Type != TypeHelloAck {
+		t.Fatalf("hello_ack envelope: %v %q", err, env.Type)
+	}
+	var ack HelloAck
+	if err := json.Unmarshal(env.Data, &ack); err != nil {
+		t.Fatal(err)
+	}
+	if ack.HeartbeatIntervalSec != 30 || ack.ObservedIP != "203.0.113.5" || ack.Country != "IS" || ack.City != "Reykjavik" {
+		t.Fatalf("hello_ack = %+v", ack)
+	}
+	// A v2.0 ack still parses, with the new fields empty.
+	if err := json.Unmarshal([]byte(`{"heartbeat_interval_sec":30}`), &ack); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := json.Unmarshal([]byte(canonicalProbeResult), &env); err != nil || env.Type != TypeProbeResult {
+		t.Fatalf("probe_result envelope: %v %q", err, env.Type)
+	}
+	var pr ProbeResult
+	if err := json.Unmarshal(env.Data, &pr); err != nil {
+		t.Fatal(err)
+	}
+	if pr.OK || pr.Error != ProbeNoEgress || pr.CheckedAt != "2026-12-17T10:00:00Z" || pr.Protocols["hysteria2"] != "unreachable" {
+		t.Fatalf("probe_result = %+v", pr)
+	}
+
+	if err := json.Unmarshal([]byte(canonicalHelloV21), &env); err != nil {
+		t.Fatal(err)
+	}
+	var h Hello
+	if err := json.Unmarshal(env.Data, &h); err != nil {
+		t.Fatal(err)
+	}
+	if h.Capabilities.Services["vpn"] != "degraded" || h.Services["vpn"] != "degraded" || h.Capabilities.AccessMode != "" {
+		t.Fatalf("hello v2.1 = %+v", h)
+	}
+	// An empty access_mode is left out, so the registration token decides.
+	out, err := json.Marshal(Capabilities{})
+	if err != nil || string(out) != `{}` {
+		t.Fatalf("empty capabilities = %s, %v", out, err)
+	}
+
+	var args struct {
+		PeerIDs      *[]string `json:"peer_ids"`
+		ConfirmEmpty bool      `json:"confirm_empty"`
+	}
+	if err := json.Unmarshal([]byte(canonicalResyncArgs), &args); err != nil || args.PeerIDs == nil || !args.ConfirmEmpty {
+		t.Fatalf("resync args = %+v, %v", args, err)
+	}
+}
+
+// The v2.1 examples in ws-protocol.md are the canonical ones above.
+func TestProtocolDocCarriesV21Examples(t *testing.T) {
+	doc, err := os.ReadFile("../../ws-protocol.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, example := range []string{canonicalHelloAckV21, canonicalProbeResult, canonicalResyncArgs} {
+		if !strings.Contains(string(doc), example) {
+			t.Errorf("ws-protocol.md lacks %s", example)
+		}
 	}
 }

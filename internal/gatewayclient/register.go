@@ -40,8 +40,10 @@ type RegistrationInput struct {
 	Zone                string
 	APIBaseURL          string
 	NodeKey             string // optional; gateway mints if empty
-	AccessMode          string // public | private
-	DeploymentProfile   string // standard | shield | sentinel
+	// AccessMode is public or private; empty lets the registration token
+	// decide (v2.1, I4).
+	AccessMode        string
+	DeploymentProfile string // standard | shield | sentinel
 }
 
 // RegistrationResult holds the gateway-issued node credentials.
@@ -50,6 +52,28 @@ type RegistrationResult struct {
 	NodeToken        string
 	NodeKey          string
 	GatewayPublicKey string
+	// The address the gateway saw the node register from and its GeoIP
+	// location (I4); empty when the gateway does not report them.
+	ObservedIP string
+	Country    string
+	City       string
+}
+
+// RegisterError is a registration the gateway answered with an error status.
+type RegisterError struct {
+	Step   int
+	Status int
+	Body   string
+}
+
+func (e *RegisterError) Error() string {
+	return fmt.Sprintf("register step%d: %d: %s", e.Step, e.Status, e.Body)
+}
+
+// Permanent reports whether retrying cannot help until the operator acts:
+// the gateway rejected the token or the request itself.
+func (e *RegisterError) Permanent() bool {
+	return e.Status >= 400 && e.Status < 500 && e.Status != http.StatusTooManyRequests && e.Status != http.StatusRequestTimeout
 }
 
 // Credentials is the persisted gateway registration state.
@@ -143,7 +167,7 @@ func Register(ctx context.Context, in RegistrationInput) (*RegistrationResult, e
 		return nil, err
 	}
 	if status != http.StatusOK {
-		return nil, fmt.Errorf("register step1: %d: %s", status, truncate(raw))
+		return nil, &RegisterError{Step: 1, Status: status, Body: truncate(raw)}
 	}
 	var challenge struct {
 		FlowID           string `json:"flow_id"`
@@ -162,8 +186,9 @@ func Register(ctx context.Context, in RegistrationInput) (*RegistrationResult, e
 		return nil, fmt.Errorf("sign challenge: %w", err)
 	}
 
-	access := in.AccessMode
-	if access != "private" {
+	// An empty access mode lets the registration token decide.
+	access := strings.ToLower(strings.TrimSpace(in.AccessMode))
+	if access != "" && access != "private" {
 		access = "public"
 	}
 
@@ -190,7 +215,7 @@ func Register(ctx context.Context, in RegistrationInput) (*RegistrationResult, e
 		return nil, err
 	}
 	if status != http.StatusOK {
-		return nil, fmt.Errorf("register step2: %d: %s", status, truncate(raw))
+		return nil, &RegisterError{Step: 2, Status: status, Body: truncate(raw)}
 	}
 	var out struct {
 		NodeID           string `json:"node_id"`
@@ -198,6 +223,9 @@ func Register(ctx context.Context, in RegistrationInput) (*RegistrationResult, e
 		NodeToken        string `json:"node_token"`
 		NodeKey          string `json:"node_key"`
 		GatewayPublicKey string `json:"gateway_public_key"`
+		ObservedIP       string `json:"observed_ip"`
+		Country          string `json:"country"`
+		City             string `json:"city"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("parse registration response: %w", err)
@@ -218,6 +246,7 @@ func Register(ctx context.Context, in RegistrationInput) (*RegistrationResult, e
 	}
 	return &RegistrationResult{
 		NodeID: nodeID, NodeToken: out.NodeToken, NodeKey: out.NodeKey, GatewayPublicKey: gwPub,
+		ObservedIP: strings.TrimSpace(out.ObservedIP), Country: strings.TrimSpace(out.Country), City: strings.TrimSpace(out.City),
 	}, nil
 }
 

@@ -28,6 +28,7 @@ type Metrics struct {
 	SingboxRebuilds    prometheus.Counter
 	PeerProvisioned    prometheus.Counter
 	PeerDeprovisioned  prometheus.Counter
+	PeersQuarantined   prometheus.Counter
 	DropUploads        *prometheus.CounterVec
 	DropUploadBytes    *prometheus.CounterVec
 	DropDownloadBytes  *prometheus.CounterVec
@@ -51,6 +52,10 @@ func NewMetrics() *Metrics {
 		}),
 		PeerDeprovisioned: promauto.NewCounter(prometheus.CounterOpts{
 			Name: "erebrus_peer_deprovisioned_total", Help: "Peers removed.",
+		}),
+		PeersQuarantined: promauto.NewCounter(prometheus.CounterOpts{
+			Name: "erebrus_peers_quarantined_total",
+			Help: "Stored peers disabled because their keys or addresses could not be parsed.",
 		}),
 		DropUploads: promauto.NewCounterVec(prometheus.CounterOpts{
 			Name: "drop_uploads_total", Help: "Drop uploads by result and scope.",

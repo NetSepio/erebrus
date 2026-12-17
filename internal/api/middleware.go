@@ -22,10 +22,12 @@ func (s *Server) gatewayAuthForPurpose(purpose string) gin.HandlerFunc {
 	return s.gatewayAuth(purpose, false)
 }
 
+// gatewayAuth reads the node's credentials on every request: registration can
+// complete after the API starts serving (ND-02), and the gateway key can be
+// pinned or rotated (ND-07).
 func (s *Server) gatewayAuth(purpose string, legacyDebug bool) gin.HandlerFunc {
-	nodeKey := s.cfg.EffectiveNodeKey()
-	gwPub := s.cfg.GatewayPublicKey
 	return func(c *gin.Context) {
+		nodeID, nodeKey, gwKeys := s.cfg.NodeAuth()
 		if nodeKey == "" {
 			if legacyDebug {
 				warnOnce.Do(func() {
@@ -45,8 +47,8 @@ func (s *Server) gatewayAuth(purpose string, legacyDebug bool) gin.HandlerFunc {
 		bearer := strings.TrimSpace(strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer "))
 		headerKey := strings.TrimSpace(c.GetHeader("X-Erebrus-Node-Key"))
 
-		if gwPub != "" && bearer != "" && headerKey != "" {
-			_, err := gatewayauth.VerifyGatewayCallPurpose(bearer, gwPub, s.cfg.NodeID, purpose)
+		if len(gwKeys) > 0 && bearer != "" && headerKey != "" {
+			_, err := gatewayauth.VerifyGatewayCallPurposeAny(bearer, gwKeys, nodeID, purpose)
 			if err == nil && subtle.ConstantTimeCompare([]byte(headerKey), []byte(nodeKey)) == 1 {
 				c.Next()
 				return

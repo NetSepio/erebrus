@@ -7,6 +7,7 @@ package api
 import (
 	"context"
 	_ "embed"
+	"net"
 	"net/http"
 	"strconv"
 	"sync"
@@ -51,9 +52,24 @@ type Server struct {
 	wireGuardPublicKey func() string
 	serviceSnapshotFn  func() map[string]string
 	pqCapabilityFn     func() any
+	vpnStateFn         func() string
+	probeFn            func() any
 	drop               *drop.Service
 	mu                 sync.RWMutex
+
+	// walletAddr is derived from the mnemonic once: BIP39 PBKDF2 is too
+	// expensive to run on every unauthenticated status request.
+	walletOnce sync.Once
+	walletAddr string
 }
+
+// SetVPNState supplies the live services.vpn value (active, degraded, down).
+// /healthz fails while it is down.
+func (s *Server) SetVPNState(fn func() string) { s.vpnStateFn = fn }
+
+// SetProbeResult supplies the gateway's last traffic-probe result for
+// /api/v2/status; the function returns nil before the first one.
+func (s *Server) SetProbeResult(fn func() any) { s.probeFn = fn }
 
 // NewServer builds the API server.
 func NewServer(cfg *config.Config, prov Provisioner, id Identity) *Server {
@@ -115,8 +131,24 @@ func (s *Server) Router() *gin.Engine {
 	// Local dashboard (intro, docs, live stats).
 	r.GET("/", func(c *gin.Context) { c.Data(http.StatusOK, "text/html; charset=utf-8", indexHTML) })
 
-	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
-	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
+	// Metrics are for a local scraper only: they describe this node's load
+	// and peers.
+	metrics := promhttp.Handler()
+	r.GET("/metrics", func(c *gin.Context) {
+		if !isLoopbackRemote(c.Request.RemoteAddr) {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		metrics.ServeHTTP(c.Writer, c.Request)
+	})
+	// The container healthcheck: unhealthy while WireGuard is down.
+	r.GET("/healthz", func(c *gin.Context) {
+		if s.vpnStateFn != nil && s.vpnStateFn() == "down" {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "down", "detail": "WireGuard interface is not up"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
 
 	v2 := r.Group("/api/v2")
 	v2.GET("/status", s.handleStatus)
@@ -162,11 +194,7 @@ func (s *Server) handleStatus(c *gin.Context) {
 		WalletChain: chain,
 		WalletLabel: wallet.ChainLabel(chain),
 	}
-	if s.cfg.Mnemonic != "" {
-		if addr, err := wallet.AddressFromMnemonic(s.cfg.Mnemonic, chain); err == nil {
-			idStatus.WalletAddress = addr
-		}
-	}
+	idStatus.WalletAddress = s.walletAddress(chain)
 	wgPort, _ := strconv.Atoi(s.cfg.WGEndpointPort)
 	if wgPort == 0 {
 		wgPort = 51820
@@ -215,7 +243,37 @@ func (s *Server) handleStatus(c *gin.Context) {
 		Capabilities: capabilities,
 		Protocols:    protocols,
 		Readiness:    rep,
+		Derived:      s.cfg.Derived,
+		Probe:        s.probeResult(),
 	})
+}
+
+func (s *Server) walletAddress(chain string) string {
+	s.walletOnce.Do(func() {
+		if s.cfg.Mnemonic == "" {
+			return
+		}
+		if addr, err := wallet.AddressFromMnemonic(s.cfg.Mnemonic, chain); err == nil {
+			s.walletAddr = addr
+		}
+	})
+	return s.walletAddr
+}
+
+func (s *Server) probeResult() any {
+	if s.probeFn == nil {
+		return nil
+	}
+	return s.probeFn()
+}
+
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (s *Server) servicesSnapshot() map[string]string {
@@ -226,6 +284,9 @@ func (s *Server) servicesSnapshot() map[string]string {
 	out := make(map[string]string, len(services)+1)
 	for name, state := range services {
 		out[name] = state
+	}
+	if s.vpnStateFn != nil {
+		out["vpn"] = s.vpnStateFn()
 	}
 	if s.drop != nil {
 		out["drop"] = s.drop.Snapshot().State

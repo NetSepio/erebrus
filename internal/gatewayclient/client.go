@@ -3,6 +3,7 @@ package gatewayclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -23,6 +24,12 @@ const (
 	writeWait        = 10 * time.Second
 	pongWait         = 95 * time.Second
 	pingPeriod       = 27 * time.Second
+
+	minBackoff = time.Second
+	maxBackoff = 60 * time.Second
+	// commandQueueSize bounds commands waiting for the worker. A full queue
+	// answers the command at once rather than stalling the read loop.
+	commandQueueSize = 32
 )
 
 // SnapshotProvider supplies protocol payloads the gateway expects.
@@ -55,8 +62,14 @@ type Client struct {
 	heartbeatUpdates chan time.Duration
 	helloRequests    chan struct{}
 	onReconnect      func()
+	onHelloAck       func(HelloAck)
+	onProbeResult    func(ProbeResult)
 	refreshToken     func(context.Context) (string, error)
 	connected        atomic.Bool
+	// acked is set when the current session receives hello_ack; Run then
+	// starts the next reconnect from the shortest backoff.
+	acked    atomic.Bool
+	commands chan Command // the current session's command queue, under mu
 
 	// Optional on-chain registry participation; nil keeps the node out of it.
 	attester      Attester
@@ -90,6 +103,13 @@ func (c *Client) SetLogger(log *slog.Logger) {
 // SetOnReconnect is called after each successful reconnect (e.g. to re-send hello).
 func (c *Client) SetOnReconnect(fn func()) { c.onReconnect = fn }
 
+// SetHelloAckHandler receives every hello_ack, including the v2.1 observed
+// address and location (I4).
+func (c *Client) SetHelloAckHandler(fn func(HelloAck)) { c.onHelloAck = fn }
+
+// SetProbeResultHandler receives the gateway's traffic-probe results (I5).
+func (c *Client) SetProbeResultHandler(fn func(ProbeResult)) { c.onProbeResult = fn }
+
 // SetTokenRefresher is called when the WS dial fails with an auth error so the
 // client can obtain a fresh control-plane PASETO before retrying.
 func (c *Client) SetTokenRefresher(fn func(context.Context) (string, error)) {
@@ -111,50 +131,86 @@ func (c *Client) RequestHello() {
 func (c *Client) Connected() bool { return c.connected.Load() }
 
 // Run dials the gateway and maintains the connection until ctx is cancelled.
+//
+// Reconnects back off from one second up to a minute and start from one
+// second again after a session that reached hello_ack. The node token is
+// refreshed only when the gateway answers the dial with 401, and Run still
+// waits before the next dial, so a gateway that fails the WebSocket upgrade
+// for another reason cannot drive a dial/refresh loop.
 func (c *Client) Run(ctx context.Context) {
-	backoff := time.Second
+	backoff := minBackoff
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		c.acked.Store(false)
 		err := c.session(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil && c.refreshToken != nil && isAuthDialError(err) {
+		if c.acked.Load() {
+			backoff = minBackoff
+		}
+		if c.refreshToken != nil && isAuthDialError(err) {
 			if tok, rerr := c.refreshToken(ctx); rerr == nil && tok != "" {
 				c.mu.Lock()
 				c.nodeToken = tok
 				c.mu.Unlock()
 				c.log.Info("gateway node token refreshed")
-				backoff = time.Second
-				continue
 			} else if rerr != nil {
 				c.log.Warn("gateway token refresh failed", "err", rerr)
 			}
 		}
-		c.log.Warn("gateway disconnected", "err", err)
-		jitter := time.Duration(rand.Int63n(int64(backoff / 5)))
-		sleep := backoff + jitter - backoff/10
-		select {
-		case <-ctx.Done():
+		c.log.Warn("gateway disconnected", "err", err, "retry_in", backoff)
+		if !sleepCtx(ctx, jittered(backoff)) {
 			return
-		case <-time.After(sleep):
 		}
-		if backoff < 60*time.Second {
-			backoff *= 2
-		}
+		backoff = min(2*backoff, maxBackoff)
 	}
 }
 
-func isAuthDialError(err error) bool {
-	if err == nil {
-		return false
+// jittered spreads reconnects by -10%..+10% so a gateway restart is not met
+// by every node at the same instant.
+func jittered(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "bad handshake") ||
-		strings.Contains(msg, "401") ||
-		strings.Contains(msg, "unauthorized")
+	return d - d/10 + time.Duration(rand.Int63n(int64(d/5)+1))
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// DialError is a failed WebSocket upgrade. Status is the gateway's HTTP
+// status, 0 when no response arrived.
+type DialError struct {
+	Status int
+	Err    error
+}
+
+func (e *DialError) Error() string {
+	if e.Status != 0 {
+		return fmt.Sprintf("ws dial: HTTP %d: %v", e.Status, e.Err)
+	}
+	return fmt.Sprintf("ws dial: %v", e.Err)
+}
+
+func (e *DialError) Unwrap() error { return e.Err }
+
+// isAuthDialError reports whether the gateway refused the node token: an
+// HTTP 401 on the upgrade. Other failed upgrades (502, 503, 429) are not
+// token problems.
+func isAuthDialError(err error) bool {
+	var de *DialError
+	return errors.As(err, &de) && de.Status == http.StatusUnauthorized
 }
 
 func (c *Client) session(ctx context.Context) error {
@@ -169,15 +225,36 @@ func (c *Client) session(ctx context.Context) error {
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+nodeToken)
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
-	ws, _, err := dialer.DialContext(ctx, wsURL, header)
+	ws, resp, err := dialer.DialContext(ctx, wsURL, header)
 	if err != nil {
-		return fmt.Errorf("ws dial: %w", err)
+		de := &DialError{Err: err}
+		if resp != nil {
+			de.Status = resp.StatusCode
+			_ = resp.Body.Close()
+		}
+		return de
 	}
 	defer ws.Close()
 
 	c.log.Info("gateway connected", "url", wsURL)
 	c.connected.Store(true)
 	defer c.connected.Store(false)
+
+	// Commands run one at a time on a worker, in arrival order, so a slow
+	// one (sync_firewall) neither blocks the read loop past pongWait nor
+	// reorders against the next.
+	sessCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	queue := make(chan Command, commandQueueSize)
+	c.mu.Lock()
+	c.commands = queue
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.commands = nil
+		c.mu.Unlock()
+	}()
+	go c.commandWorker(ctx, sessCtx, ws, queue)
 
 	if err := c.sendHello(ws); err != nil {
 		return err
@@ -195,6 +272,56 @@ func (c *Client) session(ctx context.Context) error {
 	case err := <-errCh:
 		return err
 	}
+}
+
+// commandWorker runs queued commands until the session ends. Commands run
+// under the client's context, not the session's: one that has started is not
+// cut off half way when the connection drops.
+func (c *Client) commandWorker(ctx, sessCtx context.Context, ws *websocket.Conn, queue <-chan Command) {
+	for {
+		select {
+		case <-sessCtx.Done():
+			return
+		case cmd := <-queue:
+			if err := c.runCommand(ctx, ws, cmd); err != nil {
+				c.log.Warn("gateway command result not delivered", "action", cmd.Action, "err", err)
+			}
+		}
+	}
+}
+
+func (c *Client) runCommand(ctx context.Context, ws *websocket.Conn, cmd Command) error {
+	res := c.cmds.HandleCommand(ctx, cmd)
+	frame, err := wrap(TypeCommandResult, res)
+	if err != nil {
+		return err
+	}
+	if err := c.writeMessage(ws, websocket.TextMessage, frame); err != nil {
+		return err
+	}
+	// Publish the current short ID, or withdraw endpoints if the restart failed.
+	if cmd.Action == ActionRotateReality {
+		return c.sendHello(ws)
+	}
+	return nil
+}
+
+func (c *Client) enqueueCommand(ws *websocket.Conn, cmd Command) error {
+	c.mu.Lock()
+	queue := c.commands
+	c.mu.Unlock()
+	if queue != nil {
+		select {
+		case queue <- cmd:
+			return nil
+		default:
+		}
+	}
+	frame, err := wrap(TypeCommandResult, CommandResult{RequestID: cmd.RequestID, Error: "node busy: command queue full"})
+	if err != nil {
+		return err
+	}
+	return c.writeMessage(ws, websocket.TextMessage, frame)
 }
 
 func (c *Client) sendHello(ws *websocket.Conn) error {
@@ -254,27 +381,27 @@ func (c *Client) handleFrame(ctx context.Context, ws *websocket.Conn, raw []byte
 				c.heartbeatUpdates <- interval
 			}
 		}
+		c.acked.Store(true)
+		if c.onHelloAck != nil {
+			c.onHelloAck(ack)
+		}
 		if c.onReconnect != nil {
 			c.onReconnect()
+		}
+	case TypeProbeResult:
+		var res ProbeResult
+		if err := json.Unmarshal(env.Data, &res); err != nil {
+			return err
+		}
+		if c.onProbeResult != nil {
+			c.onProbeResult(res)
 		}
 	case TypeCommand:
 		var cmd Command
 		if err := json.Unmarshal(env.Data, &cmd); err != nil {
 			return err
 		}
-		res := c.cmds.HandleCommand(ctx, cmd)
-		frame, err := wrap(TypeCommandResult, res)
-		if err != nil {
-			return err
-		}
-		if err := c.writeMessage(ws, websocket.TextMessage, frame); err != nil {
-			return err
-		}
-		// Publish the current short ID, or withdraw endpoints if the restart failed.
-		if cmd.Action == ActionRotateReality {
-			return c.sendHello(ws)
-		}
-		return nil
+		return c.enqueueCommand(ws, cmd)
 	case TypeRegistryChallenge:
 		c.onRegistryChallenge(ws, env.Data)
 	case TypeRegistryResult:

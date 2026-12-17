@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/NetSepio/erebrus/internal/config"
@@ -37,21 +38,40 @@ type Manager struct {
 	mu         sync.RWMutex
 	privateKey string
 	publicKey  string
+
+	// up is true while the interface is known to be up: set by a successful
+	// bring-up, cleared when a bring-up fails or the device disappears.
+	up          atomic.Bool
+	onUp        func()
+	quarantined func(n int)
+	// retryMin and retryMax bound the bring-up retry backoff (tests shorten them).
+	retryMin, retryMax time.Duration
 }
 
-// New constructs a Manager. Call Init before use.
+// New constructs a Manager. Call Init before use, then Run.
 func New(cfg *config.Config, st *store.Store, ctrl Controller) *Manager {
-	return &Manager{cfg: cfg, st: st, ctrl: ctrl}
+	return &Manager{cfg: cfg, st: st, ctrl: ctrl, retryMin: time.Second, retryMax: 5 * time.Minute}
 }
 
-// Init loads or generates the server keypair, writes the interface config, and
-// brings the interface up. A failure to bring the interface up (e.g. running
-// without NET_ADMIN in local dev) is logged by the caller but not fatal — the
-// conf file is still written for later activation.
+// SetOnUp registers fn to run after each successful bring-up.
+func (m *Manager) SetOnUp(fn func()) { m.onUp = fn }
+
+// SetQuarantineHook registers fn to count peers disabled because their stored
+// keys or addresses cannot be parsed.
+func (m *Manager) SetQuarantineHook(fn func(n int)) { m.quarantined = fn }
+
+// Up reports whether the WireGuard interface is up.
+func (m *Manager) Up() bool { return m.up.Load() }
+
+// Init loads or generates the server keypair, writes the interface config and
+// brings the interface up once. A failure (for example no NET_ADMIN, a missing
+// kernel module or a broken hook) is returned; Run keeps retrying it.
 func (m *Manager) Init(ctx context.Context) error {
 	if err := m.loadOrCreateKeys(ctx); err != nil {
 		return err
 	}
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
 	if err := os.MkdirAll(m.cfg.WGConfDir, 0o700); err != nil {
 		return err
 	}
@@ -59,17 +79,96 @@ func (m *Manager) Init(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := m.writeServerConf(m.tunnelPeers(activePeers(peers, time.Now()))); err != nil {
+	if err := m.writeServerConf(m.tunnelPeers(m.usablePeers(ctx, activePeers(peers, time.Now())))); err != nil {
 		return err
 	}
 	if err := m.ctrl.BringUp(m.cfg.WGInterface, m.confPath()); err != nil {
+		m.up.Store(false)
 		return err
 	}
 	if err := m.st.SetPeersSynced(ctx, true); err != nil {
 		return err
 	}
-	go m.expiryLoop(ctx)
+	m.retrySync = false
+	m.up.Store(true)
+	if m.onUp != nil {
+		go m.onUp()
+	}
 	return nil
+}
+
+// Run keeps the interface up until ctx ends: it retries a failed bring-up
+// with backoff, notices a device that disappeared, and applies peer expiry
+// once a minute. It runs whether or not the first Init succeeded.
+func (m *Manager) Run(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	backoff := m.retryMin
+	for {
+		if !m.up.Load() {
+			err := m.Init(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				slog.Warn("wireguard interface not up; retrying", "err", err, "retry_in", backoff)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				backoff = min(2*backoff, m.retryMax)
+				continue
+			}
+			slog.Info("wireguard interface up", "iface", m.cfg.WGInterface)
+			backoff = m.retryMin
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.tick(ctx)
+		}
+	}
+}
+
+// tick is one minute of Run while the interface is up: notice a device that
+// disappeared, otherwise apply peer expiry and retry failed syncs.
+func (m *Manager) tick(ctx context.Context) {
+	if _, err := m.ctrl.Stats(m.cfg.WGInterface); err != nil {
+		slog.Warn("wireguard interface disappeared; bringing it up again", "iface", m.cfg.WGInterface, "err", err)
+		m.up.Store(false)
+		return
+	}
+	if err := m.expireOnce(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("wireguard peer sync failed", "err", err)
+	}
+}
+
+// usablePeers drops peers whose keys or addresses cannot be parsed, which
+// would otherwise fail the kernel sync and wg-quick up for every peer. They
+// are disabled in the store, logged and counted; a later valid upsert of the
+// same peer enables it again.
+func (m *Manager) usablePeers(ctx context.Context, peers []*store.Peer) []*store.Peer {
+	out := make([]*store.Peer, 0, len(peers))
+	var bad []string
+	for _, p := range peers {
+		if _, err := parseDesiredPeer(m.tunnelPeer(p)); err != nil {
+			slog.Error("quarantining unusable peer: disabled until the gateway provisions it again", "peer", p.ID, "err", err)
+			bad = append(bad, p.ID)
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(bad) > 0 {
+		if err := m.st.DisablePeers(ctx, bad); err != nil {
+			slog.Warn("disable unusable peers failed", "err", err)
+		}
+		if m.quarantined != nil {
+			m.quarantined(len(bad))
+		}
+	}
+	return out
 }
 
 // ServerPublicKey returns the node's WireGuard public key.
@@ -120,10 +219,18 @@ func (m *Manager) UpsertPeer(ctx context.Context, in *store.Peer, gen store.Gene
 
 // DeletePeer removes a peer from desired state and reconciles the interface.
 func (m *Manager) DeletePeer(ctx context.Context, id string) error {
+	return m.DeletePeers(ctx, []string{id})
+}
+
+// DeletePeers removes several peers and reconciles the interface once.
+func (m *Manager) DeletePeers(ctx context.Context, ids []string) error {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
-	if err := m.st.DeletePeer(ctx, id); err != nil {
-		return err
+	for _, id := range ids {
+		if err := m.st.DeletePeer(ctx, id); err != nil {
+			m.retrySync = true
+			return err
+		}
 	}
 	return m.apply(ctx)
 }
@@ -136,7 +243,7 @@ func (m *Manager) apply(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	active := m.tunnelPeers(activePeers(peers, time.Now()))
+	active := m.tunnelPeers(m.usablePeers(ctx, activePeers(peers, time.Now())))
 	if err := m.writeServerConf(active); err != nil {
 		return err
 	}
@@ -263,21 +370,6 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) (err error) {
 	return os.Rename(tmpName, path)
 }
 
-func (m *Manager) expiryLoop(ctx context.Context) {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if err := m.expireOnce(ctx); err != nil && ctx.Err() == nil {
-				slog.Warn("wireguard peer sync failed", "err", err)
-			}
-		}
-	}
-}
-
 func (m *Manager) expireOnce(ctx context.Context) error {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
@@ -307,11 +399,15 @@ func hasExpiredEnabledPeer(peers []*store.Peer, now time.Time) bool {
 func (m *Manager) tunnelPeers(peers []*store.Peer) []*store.Peer {
 	out := make([]*store.Peer, len(peers))
 	for i, p := range peers {
-		cp := *p
-		cp.WGAllowedIP = m.ClientAddresses(p)
-		out[i] = &cp
+		out[i] = m.tunnelPeer(p)
 	}
 	return out
+}
+
+func (m *Manager) tunnelPeer(p *store.Peer) *store.Peer {
+	cp := *p
+	cp.WGAllowedIP = m.ClientAddresses(p)
+	return &cp
 }
 
 func (m *Manager) peerIPv6CIDR(p *store.Peer) string {

@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The docker workflow runs these checks before it publishes an image.
+  workflow_call:
 
 jobs:
   go:
@@ -37,6 +39,8 @@ jobs:
           set -o pipefail
           # GO-2024-3218 go-libp2p-kad-dht: DHT record censorship. No fixed
           #   version exists at any release, so there is nothing to upgrade to.
+          #   libp2p and the DHT only start with P2P_ENABLED=true (off by
+          #   default), but the code is still compiled in.
           # GO-2026-6888 andybalholm/brotli: decompression memory blow-up,
           #   reached through metacubex/utls, i.e. the REALITY handshake path.
           #   sing-box itself pins v1.1.0 and the fixed v1.2.x line pulls a new

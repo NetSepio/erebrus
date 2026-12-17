@@ -83,13 +83,36 @@ func (g *GatewayBridge) Status() string {
 }
 
 // SetStatus sets online/draining and updates the public API status mirror.
+// The state is stored, so a drained node stays drained across restarts.
 func (g *GatewayBridge) SetStatus(status string) {
 	g.mu.Lock()
 	g.status = status
 	g.mu.Unlock()
+	if err := g.svc.st.SetSetting(context.Background(), DrainStateKey, status); err != nil {
+		slog.Warn("could not store drain state; it resets on restart", "status", status, "err", err)
+	}
 	if g.svc.apiStatus != nil {
 		g.svc.apiStatus(status)
 	}
+}
+
+// DrainStateKey is the node_settings key holding online/draining.
+const DrainStateKey = "node_status"
+
+// LoadStatus returns the stored online/draining state, online by default.
+func LoadStatus(ctx context.Context, st *store.Store) string {
+	v, err := st.GetSetting(ctx, DrainStateKey)
+	if err == nil && v == "draining" {
+		return "draining"
+	}
+	return "online"
+}
+
+// RestoreStatus sets the bridge to the stored state without writing it back.
+func (g *GatewayBridge) RestoreStatus(status string) {
+	g.mu.Lock()
+	g.status = status
+	g.mu.Unlock()
 }
 
 func (g *GatewayBridge) BuildHello(_ string) gatewayclient.Hello {
@@ -118,6 +141,7 @@ func (g *GatewayBridge) BuildHello(_ string) gatewayclient.Hello {
 			Obfs: obfs,
 		}
 	}
+	services := g.serviceSnapshot()
 	return gatewayclient.Hello{
 		NodeID:  g.peerID,
 		Version: cfg.Version,
@@ -137,10 +161,11 @@ func (g *GatewayBridge) BuildHello(_ string) gatewayclient.Hello {
 			AccessMode: cfg.Mode.GatewayAccessMode(),
 			Drop:       g.dropCapability(),
 			PQ:         g.pqCapability(),
+			Services:   map[string]string{"vpn": services["vpn"]},
 		},
 		Endpoints:         eps,
 		DeploymentProfile: cfg.ErebrusProfile,
-		Services:          g.serviceSnapshot(),
+		Services:          services,
 	}
 }
 
@@ -148,10 +173,14 @@ func (g *GatewayBridge) BuildHeartbeat(status string) gatewayclient.Heartbeat {
 	live := g.svc.wg.Stats()
 	peers, peersErr := g.svc.st.ListPeers(context.Background())
 	var pqPeers *int
+	connected := live.Connected
 	if peersErr != nil {
 		slog.Warn("peer list unavailable; omitting wg_peers_pq", "err", peersErr)
 		peers = nil
 	} else {
+		// Probe peers are the gateway's own test tunnels, not clients (I7).
+		connected = clientConnected(g.svc.wg.PeerTransfers(), probeKeys(peers), time.Now())
+		peers = clientPeers(peers)
 		n := countSealedPeers(peers, time.Now())
 		pqPeers = &n
 	}
@@ -176,7 +205,7 @@ func (g *GatewayBridge) BuildHeartbeat(status string) gatewayclient.Heartbeat {
 		Status: status,
 		Load: gatewayclient.Load{
 			WGPeersRegistered: len(peers),
-			WGPeersConnected:  live.Connected,
+			WGPeersConnected:  connected,
 			WGPeersPQ:         pqPeers,
 			ProxySessions:     0,
 			CPUPct:            g.cpuUsedPct(),
@@ -203,7 +232,7 @@ func countSealedPeers(peers []*store.Peer, now time.Time) int {
 }
 
 func (g *GatewayBridge) serviceSnapshot() map[string]string {
-	services := map[string]string{"vpn": "active"}
+	services := map[string]string{"vpn": g.svc.VPNState()}
 	if g.agent == nil {
 		if g.drop != nil {
 			services["drop"] = g.drop.Snapshot().State
@@ -211,6 +240,9 @@ func (g *GatewayBridge) serviceSnapshot() map[string]string {
 		return services
 	}
 	for name, state := range g.agent.Snapshot() {
+		if name == "vpn" {
+			continue // the live state above wins over the agent's static entry
+		}
 		services[name] = state
 	}
 	if g.drop != nil {
@@ -245,6 +277,9 @@ func (g *GatewayBridge) BuildUsageReport() gatewayclient.UsageReport {
 	}
 	byKey := map[string]string{}
 	for _, p := range peers {
+		if IsProbePeer(p.ID) {
+			continue // probe traffic is not client usage (I7)
+		}
 		byKey[p.WGPublicKey] = p.ID
 	}
 	transfers := g.svc.wg.PeerTransfers()
@@ -297,15 +332,24 @@ func (g *GatewayBridge) HandleCommand(ctx context.Context, cmd gatewayclient.Com
 			res.Error = err.Error()
 		}
 	case gatewayclient.ActionResyncPeers:
+		// peer_ids is the authoritative list. Missing or misspelt arguments
+		// must not read as "keep nothing", so the key is required and an
+		// empty list needs confirm_empty: true.
 		var args struct {
-			PeerIDs []string `json:"peer_ids"`
+			PeerIDs      *[]string `json:"peer_ids"`
+			ConfirmEmpty bool      `json:"confirm_empty"`
 		}
-		if err := json.Unmarshal(cmd.Args, &args); err != nil {
+		if len(cmd.Args) == 0 || json.Unmarshal(cmd.Args, &args) != nil || args.PeerIDs == nil {
 			res.OK = false
-			res.Error = "invalid args"
+			res.Error = "invalid args: peer_ids is required"
 			return res
 		}
-		missing, err := g.svc.ResyncPeers(ctx, args.PeerIDs)
+		if len(*args.PeerIDs) == 0 && !args.ConfirmEmpty {
+			res.OK = false
+			res.Error = "refused: an empty peer_ids deletes every peer; send confirm_empty: true to do that"
+			return res
+		}
+		missing, err := g.svc.ResyncPeers(ctx, *args.PeerIDs)
 		if err != nil {
 			res.OK = false
 			res.Error = err.Error()

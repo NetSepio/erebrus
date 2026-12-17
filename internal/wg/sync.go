@@ -2,6 +2,7 @@ package wg
 
 import (
 	"fmt"
+	"log/slog"
 	"net"
 	"sort"
 	"strings"
@@ -12,7 +13,10 @@ import (
 
 // peerSyncDiff returns the minimum wgctrl peer operations that make the live
 // device match desired. Unchanged peers are omitted so handshake state,
-// learned endpoints, and transfer counters stay intact.
+// learned endpoints, and transfer counters stay intact. A desired peer that
+// cannot be parsed is left out (and so removed from the device) instead of
+// failing the sync for every other peer; the Manager quarantines such rows
+// before they get here.
 //
 // The returned configs must be applied with ReplacePeers=false.
 func peerSyncDiff(current []wgtypes.Peer, desired []*store.Peer) ([]wgtypes.PeerConfig, error) {
@@ -28,7 +32,8 @@ func peerSyncDiff(current []wgtypes.Peer, desired []*store.Peer) ([]wgtypes.Peer
 		}
 		d, err := parseDesiredPeer(p)
 		if err != nil {
-			return nil, err
+			slog.Error("skipping unusable peer in WireGuard sync", "peer", p.ID, "err", err)
+			continue
 		}
 		want[d.pub] = d
 	}

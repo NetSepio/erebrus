@@ -156,3 +156,94 @@ Not a WebSocket message, recorded here because the gateway relays it:
 - The gateway forwards `wg_psk_sealed` (at most 4 KiB) unchanged and only to a
   PQ-capable node; otherwise it answers `PQ_UNAVAILABLE`. It never logs, stores
   or caches the value.
+
+## v2.1 — additive fields and messages
+
+Everything in this section is additive. A v2.0 gateway ignores the new node
+fields, and a v2.0 node ignores the new gateway fields and messages. The
+gateway is released first, so new nodes do not meet a v2.0 gateway.
+
+### `hello.capabilities.access_mode` may be empty (node → gateway)
+
+A node whose operator did not set `EREBRUS_ACCESS` leaves `access_mode` out of
+`hello` and sends `"access_mode": ""` at registration. The gateway then
+applies the registration token's access mode. `public` and `private` keep
+their v2.0 meaning.
+
+### `services.vpn` states (node → gateway)
+
+`services.vpn` in `hello` and `heartbeat`, and `capabilities.services.vpn` in
+`hello`, carry the live VPN state:
+
+```text
+active | degraded | down
+```
+
+- `down`: the WireGuard interface is not up. The node keeps retrying the
+  bring-up in the background.
+- `degraded`: the interface is up, but the node's egress self-check has not
+  passed yet or fails: IP forwarding is off, a FORWARD or MASQUERADE rule is
+  missing, or a connection from the node's tunnel address does not reach the
+  internet. The check runs after each bring-up and every 5 minutes (every
+  minute while it fails).
+- `active`: the interface is up and the self-check passes.
+
+The gateway hides a node that reports anything but `active`.
+
+```json
+{
+  "type": "hello",
+  "data": {
+    "node_id": "12D3...",
+    "version": "2.1.0",
+    "capabilities": { "services": { "vpn": "degraded" } },
+    "services": { "vpn": "degraded" }
+  }
+}
+```
+
+### `hello_ack` gains `observed_ip`, `country` and `city` (gateway → node)
+
+The address the gateway saw the node connect from and that address's GeoIP
+location. Each is omitted when empty. The registration response carries the
+same three fields.
+
+```json
+{"type":"hello_ack","data":{"heartbeat_interval_sec":30,"observed_ip":"203.0.113.5","country":"IS","city":"Reykjavik"}}
+```
+
+A node that worked out its own address (`WG_ENDPOINT_HOST` unset) stores a
+different `observed_ip` and advertises it after its next restart. A node with
+an explicit `WG_ENDPOINT_HOST` only logs a warning.
+
+### `probe_result` (gateway → node, new message)
+
+The result of the gateway's traffic probe of this node:
+
+```json
+{"type":"probe_result","data":{"ok":false,"error":"no_egress","checked_at":"2026-12-17T10:00:00Z","protocols":{"wireguard":"ok","vless-reality":"ok","hysteria2":"unreachable"}}}
+```
+
+- `error` is one of `provision_failed`, `no_handshake`, `no_dns`, `no_egress`,
+  `wrong_exit_ip`, or empty when `ok` is true.
+- `protocols` maps each carrier to `ok` or `unreachable`.
+- The node logs a failure at warn with a hint, logs a recovery at info, and
+  shows the last result under `probe` in `/api/v2/status`.
+
+### Probe peers
+
+The probe provisions a peer whose id is `probe-` followed by a UUID. The node
+leaves `probe-*` peers out of `wg_peers_registered`, `wg_peers_connected`,
+`wg_peers_pq` and `usage_report`, and `resync_peers` never deletes them.
+
+### `resync_peers` arguments
+
+`peer_ids` is required. A command with missing, `null` or misspelt arguments
+fails with `ok: false` and deletes nothing. An empty list deletes every peer
+except probe peers, so it needs explicit confirmation:
+
+```json
+{"type":"command","data":{"request_id":"r1","action":"resync_peers","args":{"peer_ids":[],"confirm_empty":true}}}
+```
+
+The node deletes all stale peers in one batch and applies WireGuard once.

@@ -30,10 +30,15 @@ type Input struct {
 	GatewayRegistered  bool
 	GatewayConnected   bool
 	WireGuardOK        bool
-	StealthListening   bool
-	FirewallOK         bool
-	FirewallDetail     string
-	DropState          string
+	// EgressChecked is true once the egress self-check has run; EgressOK and
+	// EgressDetail are its last result.
+	EgressChecked    bool
+	EgressOK         bool
+	EgressDetail     string
+	StealthListening bool
+	FirewallOK       bool
+	FirewallDetail   string
+	DropState        string
 }
 
 // Evaluate builds a readiness report from config and runtime signals.
@@ -60,6 +65,7 @@ func Evaluate(in Input) Report {
 			OK:     in.WireGuardOK,
 			Detail: wireguardDetail(in.WireGuardOK),
 		},
+		egressCheck(in),
 	}
 	checks = append(checks, stealthCheck(cfg, in.StealthListening))
 	checks = append(checks, firewallCheck(cfg, in.FirewallOK, in.FirewallDetail))
@@ -120,6 +126,20 @@ func wireguardDetail(ok bool) string {
 		return "interface ready"
 	}
 	return "interface not up — check NET_ADMIN and wireguard-tools"
+}
+
+// egressCheck reports whether client traffic can leave the node (ND-18).
+func egressCheck(in Input) Check {
+	switch {
+	case !in.WireGuardOK:
+		return Check{ID: "egress", OK: false, Detail: "WireGuard interface is not up"}
+	case !in.EgressChecked:
+		return Check{ID: "egress", OK: false, Detail: "self-check pending"}
+	case !in.EgressOK:
+		return Check{ID: "egress", OK: false, Detail: in.EgressDetail}
+	default:
+		return Check{ID: "egress", OK: true, Detail: in.EgressDetail}
+	}
 }
 
 func stealthCheck(cfg *config.Config, listening bool) Check {
@@ -201,11 +221,16 @@ func Preboot(cfg *config.Config) Report {
 	if cfg == nil {
 		return Report{Checks: []Check{{ID: "config", OK: false, Detail: "configuration not loaded"}}}
 	}
+	address := Check{ID: "public_address", OK: cfg.WGEndpointHost != "", Detail: cfg.WGEndpointHost}
+	if cfg.WGEndpointHost == "" && cfg.GatewayEnabled() {
+		address = Check{ID: "public_address", OK: true, Optional: true, Detail: "asked from the gateway at node start"}
+	}
 	checks := []Check{
 		{ID: "identity", OK: cfg.Mnemonic != "", Detail: identityDetail(cfg.Mnemonic != "", cfg.Mnemonic != "")},
-		{ID: "public_address", OK: cfg.WGEndpointHost != "", Detail: cfg.WGEndpointHost},
+		address,
 		apiKeyCheck(cfg),
 		{ID: "wireguard", OK: true, Optional: true, Detail: "checked after node start"},
+		{ID: "egress", OK: true, Optional: true, Detail: "checked after node start"},
 	}
 	if cfg.EnableStealth {
 		checks = append(checks, Check{ID: "stealth", OK: true, Optional: true, Detail: "checked after node start"})
@@ -230,6 +255,8 @@ func AccessModeLabel(mode config.RuntimeMode) string {
 		return "Private"
 	case config.ModePublic:
 		return "Public"
+	case config.ModeFromToken:
+		return "Set by registration token"
 	default:
 		return string(mode)
 	}
@@ -242,6 +269,8 @@ func AccessModeHint(mode config.RuntimeMode) string {
 		return "Only your org and devices can use this node."
 	case config.ModePublic:
 		return "Listed on the network for users to connect."
+	case config.ModeFromToken:
+		return "The registration token chose public or private; set EREBRUS_ACCESS to override."
 	default:
 		return ""
 	}

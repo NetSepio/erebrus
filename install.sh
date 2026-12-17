@@ -20,12 +20,26 @@ STATE_DIR="${STATE_DIR:-/var/lib/erebrus}"
 ENV_DIR="/etc/erebrus"
 BUILD_TAGS="with_utls"
 
+# Settings given on this run (env or flags). A re-run writes these into an
+# existing .env and keeps every other line of it as it is.
+GIVEN_KEYS=()
+given() { local k; for k in "${GIVEN_KEYS[@]:-}"; do [[ "$k" == "$1" ]] && return 0; done; return 1; }
+for __k in HTTP_PORT WG_ENDPOINT_PORT STEALTH_TCP_PORT STEALTH_UDP_PORT P2P_ENABLED P2P_LISTEN_PORT \
+  EREBRUS_PROFILE DROP_ENABLED DROP_STORAGE_MAX DROP_SWARM_PORT DROP_WEBUI_ENABLED \
+  GATEWAY_URL CHAIN_REGISTRATION EREBRUS_IMAGE EREBRUS_ACCESS; do
+  if [[ -n "${!__k+x}" ]]; then GIVEN_KEYS+=("$__k"); fi
+done
+unset __k
+if [[ -n "${ACCESS+x}" ]]; then GIVEN_KEYS+=(EREBRUS_ACCESS); fi
+if [[ -n "${WG_PORT+x}" ]]; then GIVEN_KEYS+=(WG_ENDPOINT_PORT); fi
+
 # Ports
 HTTP_PORT="${HTTP_PORT:-9080}"        # tcp  REST API
-WG_PORT="${WG_ENDPOINT_PORT:-51820}"  # udp  WireGuard
+WG_PORT="${WG_ENDPOINT_PORT:-${WG_PORT:-51820}}"  # udp  WireGuard
 STEALTH_TCP_PORT="${STEALTH_TCP_PORT:-443}"  # tcp  VLESS+REALITY
 STEALTH_UDP_PORT="${STEALTH_UDP_PORT:-443}"  # udp  Hysteria2
-P2P_PORT="${P2P_LISTEN_PORT:-9002}"         # tcp  libp2p/DHT
+P2P_ENABLED="${P2P_ENABLED:-false}"         # libp2p/DHT is opt-in
+P2P_PORT="${P2P_LISTEN_PORT:-9002}"         # tcp  libp2p/DHT (only when enabled)
 
 # Minimum acceptable throughput for an exit node (Mbps)
 MIN_DOWN_MBPS="${MIN_DOWN_MBPS:-50}"
@@ -33,8 +47,9 @@ MIN_UP_MBPS="${MIN_UP_MBPS:-20}"
 
 # Behaviour toggles
 ACCESS="${EREBRUS_ACCESS:-${ACCESS:-}}"
-PROFILE="${EREBRUS_PROFILE:-standard}"
-DROP="${DROP_ENABLED:-false}"
+# Empty means "not chosen on this run": a re-run reads it back from .env.
+PROFILE="${EREBRUS_PROFILE:-}"
+DROP="${DROP_ENABLED:-}"
 INTERACTIVE="${INTERACTIVE:-false}"
 DROP_STORAGE_MAX="${DROP_STORAGE_MAX:-10GB}"
 DROP_SWARM_PORT="${DROP_SWARM_PORT:-4001}"
@@ -96,10 +111,10 @@ EOF
 # ---------------------------------------------------------------------------
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --access) ACCESS="${2:-}"; shift 2 ;;
-    --profile) PROFILE="${2:-}"; shift 2 ;;
-    --drop) DROP="true"; shift ;;
-    --no-drop) DROP="false"; shift ;;
+    --access) ACCESS="${2:-}"; GIVEN_KEYS+=(EREBRUS_ACCESS); shift 2 ;;
+    --profile) PROFILE="${2:-}"; GIVEN_KEYS+=(EREBRUS_PROFILE); shift 2 ;;
+    --drop) DROP="true"; GIVEN_KEYS+=(DROP_ENABLED); shift ;;
+    --no-drop) DROP="false"; GIVEN_KEYS+=(DROP_ENABLED); shift ;;
     -y|--yes) ASSUME_YES=true; shift ;;
     --interactive) INTERACTIVE=true; shift ;;
     --skip-checks) SKIP_CHECKS=true; shift ;;
@@ -110,16 +125,21 @@ Erebrus v2 node installer
 
 Minimal unattended install (container + standard profile; everything else derived):
 
-  MNEMONIC="..." \
-  EREBRUS_ACCESS=public \
   EREBRUS_NODE_REGISTRATION_TOKEN="ere_reg_..." \
   bash install.sh --yes --skip-checks
 
-Optional: --drop, INSTALL_DIR, WG_ENDPOINT_HOST,
-  NODE_NAME, EREBRUS_IMAGE, REGION, ZONE.
+The installer generates MNEMONIC when none is given (back it up). The node
+works out its public address, region, name, NAT and the rest at startup.
+
+Optional env: MNEMONIC, EREBRUS_IMAGE (pin a version tag), GATEWAY_URL
+  (default https://gateway.erebrus.io; "off" for no control plane), INSTALL_DIR.
+
+Re-running the installer upgrades the node and keeps .env: it only adds or
+updates the settings given on that run. Plain upgrade:
+  cd /opt/erebrus && docker compose pull && docker compose up -d
 
 Usage: install.sh [options]
-  --access private|public          Gateway visibility (required unless EREBRUS_ACCESS is set)
+  --access private|public          Override the registration token's access mode
   --profile standard|shield|sentinel  Deployment profile (default: standard)
   --drop                    Enable the optional Kubo/IPFS Drop sidecar
   --no-drop                 Disable Drop and preserve existing Kubo data
@@ -129,8 +149,9 @@ Usage: install.sh [options]
   --branch <name>           Source branch to build from (default: main)
   -h, --help                This help
 
-Required env: MNEMONIC, EREBRUS_ACCESS (or ACCESS), EREBRUS_NODE_REGISTRATION_TOKEN
-Derived: public IP/region/zone, node name, gateway URL, API token (preserved on reinstall).
+Required env: EREBRUS_NODE_REGISTRATION_TOKEN (alias NODE_REGISTRATION_KEY)
+Derived by the node: public address, region, node name, access mode (from the
+token), NAT interface, API key.
 Linux only (x86_64/arm64). Needs a static public IP, bandwidth, and open ports.
 USAGE
       exit 0 ;;
@@ -205,7 +226,7 @@ check_static_ip() {
   else
     warn "Public IP $PUBLIC_IP is NOT on a local interface — host appears to be behind NAT."
   warn "Inbound traffic will only reach this node if that IP is STATIC and ports"
-  warn "$HTTP_PORT/tcp, $WG_PORT/udp, $STEALTH_TCP_PORT/tcp, $STEALTH_UDP_PORT/udp, and $P2P_PORT/tcp are forwarded here."
+  warn "$HTTP_PORT/tcp, $WG_PORT/udp, $STEALTH_TCP_PORT/tcp and $STEALTH_UDP_PORT/udp are forwarded here."
     confirm "Continue anyway?" n || die "aborted: a static, routable public IP is required"
   fi
   warn "Note: the installer cannot prove the IP is permanent — make sure it is STATIC,"
@@ -350,6 +371,7 @@ normalize_access() {
   esac
 }
 
+# Access mode is optional: without one the registration token decides.
 choose_access() {
   local raw="${ACCESS:-${EREBRUS_ACCESS:-}}"
   if [[ -n "$raw" ]]; then
@@ -357,31 +379,34 @@ choose_access() {
     ok "Access mode: $ACCESS"
     return
   fi
-  if $ASSUME_YES || [[ -z "$TTY" ]]; then
-    die "EREBRUS_ACCESS (or ACCESS) is required — set private or public"
+  if ! $INTERACTIVE || $ASSUME_YES || [[ -z "$TTY" ]]; then
+    ok "Access mode: set by the registration token"
+    return
   fi
   echo
   echo -e "${C_BOLD}Choose access mode:${C_RESET}"
-  echo "  1) private — your devices and org members only"
-  echo "  2) public  — listed on the network for entitled users"
-  local c; ask c "Selection [1/2]" "1"
+  echo "  1) as the registration token says (default)"
+  echo "  2) private — your devices and org members only"
+  echo "  3) public  — listed on the network for entitled users"
+  local c; ask c "Selection [1/2/3]" "1"
   case "$c" in
-    1|private) ACCESS="private" ;;
-    2|public)  ACCESS="public" ;;
+    1|token) ACCESS="" ;;
+    2|private) ACCESS="private"; GIVEN_KEYS+=(EREBRUS_ACCESS) ;;
+    3|public)  ACCESS="public"; GIVEN_KEYS+=(EREBRUS_ACCESS) ;;
     *) die "invalid selection: $c" ;;
   esac
-  ok "Access mode: $ACCESS"
+  ok "Access mode: ${ACCESS:-set by the registration token}"
 }
 
 choose_profile() {
-  PROFILE="${PROFILE:-standard}"
   if [[ -n "$PROFILE" ]]; then
     case "$PROFILE" in
       standard|shield|sentinel) ok "Profile: $PROFILE"; return ;;
       *) die "invalid profile: $PROFILE (use standard, shield, or sentinel)" ;;
     esac
   fi
-  $INTERACTIVE || { PROFILE="standard"; ok "Profile: $PROFILE"; return; }
+  { $INTERACTIVE && [[ -n "$TTY" ]] && ! $ASSUME_YES; } || { PROFILE="standard"; ok "Profile: $PROFILE"; return; }
+  GIVEN_KEYS+=(EREBRUS_PROFILE)
   echo
   echo -e "${C_BOLD}Choose deployment profile:${C_RESET}"
   echo "  1) Erebrus — VPN node only (default)"
@@ -407,7 +432,7 @@ choose_drop() {
   elif $ASSUME_YES || [[ -z "$TTY" ]] || ! $INTERACTIVE; then
     DROP="false"
   elif confirm "Enable Erebrus Drop (Kubo/IPFS storage)?" n; then
-    DROP="true"
+    DROP="true"; GIVEN_KEYS+=(DROP_ENABLED)
   else
     DROP="false"
   fi
@@ -418,14 +443,13 @@ choose_drop() {
 }
 
 # config values — preserve operator env overrides (also filled from existing .env later)
-NODE_NAME="${NODE_NAME:-}"; REGION="${REGION:-}"; ZONE="${ZONE:-}"
-WG_ENDPOINT_HOST="${WG_ENDPOINT_HOST:-}"; MNEMONIC="${MNEMONIC:-}"
-NODE_API_TOKEN="${NODE_API_TOKEN:-}"; NODE_KEY="${NODE_KEY:-}"
-EREBRUS_NODE_REGISTRATION_TOKEN="${EREBRUS_NODE_REGISTRATION_TOKEN:-${EREBRUS_ORG_ENROLLMENT_SECRET:-}}"
-GATEWAY_URL="${GATEWAY_URL:-https://gateway.erebrus.io}"
-ENABLE_STEALTH="${ENABLE_STEALTH:-}"; REALITY_SERVER_NAMES="${REALITY_SERVER_NAMES:-www.microsoft.com}"
-HYSTERIA2_OBFS_PASSWORD="${HYSTERIA2_OBFS_PASSWORD:-}"
-EREBRUS_BIN=""  # path/way to invoke binary for genmnemonic
+MNEMONIC="${MNEMONIC:-}"
+EREBRUS_NODE_REGISTRATION_TOKEN="${EREBRUS_NODE_REGISTRATION_TOKEN:-${NODE_REGISTRATION_KEY:-${EREBRUS_ORG_ENROLLMENT_SECRET:-}}}"
+WG_ENDPOINT_HOST="${WG_ENDPOINT_HOST:-}"  # summary only; the node works it out
+DEFAULT_GATEWAY_URL="https://gateway.erebrus.io"
+GATEWAY_URL="${GATEWAY_URL-}"
+CHAIN_REGISTRATION="${CHAIN_REGISTRATION:-}"
+SHIELD_ADMIN_USER="${SHIELD_ADMIN_USER:-}"; SHIELD_ADMIN_PASSWORD="${SHIELD_ADMIN_PASSWORD:-}"
 
 # pipefail-safe: do not truncate a pipeline with a second head (SIGPIPE → non-zero)
 rand_token() {
@@ -439,28 +463,42 @@ rand_token() {
 
 read_env_value() {
   local f="$1" key="$2"
-  grep -m1 "^${key}=" "$f" 2>/dev/null | sed "s/^${key}=//" | tr -d '\r' || true
+  run grep -m1 "^${key}=" "$f" 2>/dev/null | sed "s/^${key}=//" | tr -d '\r' || true
 }
 
+env_has() { run grep -q "^${2}=" "$1" 2>/dev/null; }
+
+# Read settings back from an existing .env, so a re-run keeps the profile,
+# Drop, gateway and ports it was installed with. Values given on this run win.
 load_existing_env_values() {
   local f="$INSTALL_DIR/.env"
-  [[ -f "$f" ]] || return 0
-  info "Loading existing values from $f"
+  run test -f "$f" || return 0
+  info "Loading existing values from $f (a re-run keeps them)"
   MNEMONIC="${MNEMONIC:-$(read_env_value "$f" MNEMONIC)}"
-  ACCESS="${ACCESS:-${EREBRUS_ACCESS:-$(read_env_value "$f" EREBRUS_ACCESS)}}"
   EREBRUS_NODE_REGISTRATION_TOKEN="${EREBRUS_NODE_REGISTRATION_TOKEN:-$(read_env_value "$f" EREBRUS_NODE_REGISTRATION_TOKEN)}"
-  NODE_NAME="${NODE_NAME:-$(read_env_value "$f" NODE_NAME)}"
+  EREBRUS_NODE_REGISTRATION_TOKEN="${EREBRUS_NODE_REGISTRATION_TOKEN:-$(read_env_value "$f" NODE_REGISTRATION_KEY)}"
+  ACCESS="${ACCESS:-$(read_env_value "$f" EREBRUS_ACCESS)}"
+  PROFILE="${PROFILE:-$(read_env_value "$f" EREBRUS_PROFILE)}"
+  DROP="${DROP:-$(read_env_value "$f" DROP_ENABLED)}"
   WG_ENDPOINT_HOST="${WG_ENDPOINT_HOST:-$(read_env_value "$f" WG_ENDPOINT_HOST)}"
-  REGION="${REGION:-$(read_env_value "$f" REGION)}"
-  ZONE="${ZONE:-$(read_env_value "$f" ZONE)}"
-  NODE_API_TOKEN="${NODE_API_TOKEN:-$(read_env_value "$f" NODE_API_TOKEN)}"
-  NODE_KEY="${NODE_KEY:-$(read_env_value "$f" NODE_KEY)}"
-  ENABLE_STEALTH="${ENABLE_STEALTH:-$(read_env_value "$f" ENABLE_STEALTH)}"
-  HYSTERIA2_OBFS_PASSWORD="${HYSTERIA2_OBFS_PASSWORD:-$(read_env_value "$f" HYSTERIA2_OBFS_PASSWORD)}"
   SHIELD_ADMIN_USER="${SHIELD_ADMIN_USER:-$(read_env_value "$f" SHIELD_ADMIN_USER)}"
   SHIELD_ADMIN_PASSWORD="${SHIELD_ADMIN_PASSWORD:-$(read_env_value "$f" SHIELD_ADMIN_PASSWORD)}"
-  P2P_PORT="${P2P_LISTEN_PORT:-$(read_env_value "$f" P2P_LISTEN_PORT)}"
-  P2P_PORT="${P2P_PORT:-9002}"
+  given CHAIN_REGISTRATION || CHAIN_REGISTRATION="${CHAIN_REGISTRATION:-$(read_env_value "$f" CHAIN_REGISTRATION)}"
+  if ! given GATEWAY_URL && env_has "$f" GATEWAY_URL; then
+    GATEWAY_URL="$(read_env_value "$f" GATEWAY_URL)"
+  fi
+  local v
+  given EREBRUS_IMAGE || { v="$(read_env_value "$f" EREBRUS_IMAGE)"; [[ -n "$v" ]] && EREBRUS_IMAGE="$v"; }
+  given HTTP_PORT || { v="$(read_env_value "$f" HTTP_PORT)"; [[ -n "$v" ]] && HTTP_PORT="$v"; }
+  given WG_ENDPOINT_PORT || { v="$(read_env_value "$f" WG_ENDPOINT_PORT)"; [[ -z "$v" ]] && v="$(read_env_value "$f" WG_PORT)"; [[ -n "$v" ]] && WG_PORT="$v"; }
+  given STEALTH_TCP_PORT || { v="$(read_env_value "$f" STEALTH_TCP_PORT)"; [[ -n "$v" ]] && STEALTH_TCP_PORT="$v"; }
+  given STEALTH_UDP_PORT || { v="$(read_env_value "$f" STEALTH_UDP_PORT)"; [[ -n "$v" ]] && STEALTH_UDP_PORT="$v"; }
+  given P2P_ENABLED || { v="$(read_env_value "$f" P2P_ENABLED)"; [[ -n "$v" ]] && P2P_ENABLED="$v"; }
+  given P2P_LISTEN_PORT || { v="$(read_env_value "$f" P2P_LISTEN_PORT)"; [[ -n "$v" ]] && P2P_PORT="$v"; }
+  given DROP_STORAGE_MAX || { v="$(read_env_value "$f" DROP_STORAGE_MAX)"; [[ -n "$v" ]] && DROP_STORAGE_MAX="$v"; }
+  given DROP_SWARM_PORT || { v="$(read_env_value "$f" DROP_SWARM_PORT)"; [[ -n "$v" ]] && DROP_SWARM_PORT="$v"; }
+  given DROP_WEBUI_ENABLED || { v="$(read_env_value "$f" DROP_WEBUI_ENABLED)"; [[ -n "$v" ]] && DROP_WEBUI_ENABLED="$v"; }
+  return 0
 }
 
 ensure_required_inputs() {
@@ -476,82 +514,34 @@ ensure_required_inputs() {
   fi
   [[ -n "$EREBRUS_NODE_REGISTRATION_TOKEN" ]] || die "EREBRUS_NODE_REGISTRATION_TOKEN is required"
 
-  if [[ -z "${MNEMONIC:-}" ]]; then
-    if [[ -n "$TTY" ]] && ! $ASSUME_YES; then
-      ask MNEMONIC "Node mnemonic (12 words)" ""
-    else
-      die "MNEMONIC is required"
-    fi
+  # MNEMONIC may stay empty: ensure_mnemonic generates one once the image is
+  # available, and asks the operator to back it up.
+  if [[ -z "${MNEMONIC:-}" ]] && $INTERACTIVE && [[ -n "$TTY" ]] && ! $ASSUME_YES; then
+    ask MNEMONIC "Node mnemonic (12 words; leave empty to generate one)" ""
   fi
-  [[ -n "$MNEMONIC" ]] || die "MNEMONIC is required"
-}
-
-# For US nodes, derive east/west from ipinfo longitude when ZONE is unset.
-# Early exits must be status 0: `[[ … ]] || return` returns 1 after a failed test
-# and aborts the installer under `set -e` (broke every non-US region).
-detect_zone() {
-  if [[ -n "${ZONE:-}" ]]; then
-    return 0
-  fi
-  local country="${REGION:-}"
-  country="$(echo "$country" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')"
-  if [[ "$country" != "US" ]]; then
-    return 0
-  fi
-  local loc lon
-  loc="$(curl -fsS --max-time 6 https://ipinfo.io/loc 2>/dev/null | tr -d '[:space:]' || true)"
-  if [[ "$loc" != *,* ]]; then
-    return 0
-  fi
-  lon="${loc#*,}"
-  if awk -v lon="$lon" 'BEGIN { if (lon+0 < -102) exit 0; exit 1 }'; then
-    ZONE="west"
-  else
-    ZONE="east"
-  fi
-  return 0
 }
 
 gather_config() {
   echo; info "${C_BOLD}Node configuration${C_RESET}"
-  REGION="${REGION:-$(curl -fsS --max-time 6 https://ipinfo.io/country 2>/dev/null | tr -d '[:space:]' || echo unknown)}"
-  # Opt-in, defaulting to off: an existing node that upgrades keeps its current
-  # behaviour unless the operator says yes here or sets CHAIN_REGISTRATION.
+  # Opt-in, defaulting to off: an existing node keeps its current setting
+  # unless the operator says yes here or sets CHAIN_REGISTRATION.
   if [[ -z "${CHAIN_REGISTRATION:-}" ]]; then
-    if [[ ${#REGION} -eq 2 ]] && confirm "Publish this node's identity to the on-chain registry? The gateway pays the transaction fee; your node never needs funds." n; then
-      CHAIN_REGISTRATION=on
+    if $INTERACTIVE && confirm "Publish this node's identity to the on-chain registry? The gateway pays the transaction fee; your node never needs funds." n; then
+      CHAIN_REGISTRATION=on; GIVEN_KEYS+=(CHAIN_REGISTRATION)
     else
       CHAIN_REGISTRATION=off
     fi
   fi
-  detect_zone
-  if [[ -n "${ZONE:-}" ]]; then
-    ok "Zone: ${ZONE}"
-  fi
-
-  NODE_NAME="${NODE_NAME:-erebrus-$(hostname -s 2>/dev/null || echo node)}"
-  WG_ENDPOINT_HOST="${WG_ENDPOINT_HOST:-$PUBLIC_IP}"
-  GATEWAY_URL="${GATEWAY_URL:-https://gateway.erebrus.io}"
-  ENABLE_STEALTH="${ENABLE_STEALTH:-true}"
-  if [[ -z "${NODE_API_TOKEN:-}" ]]; then
-    NODE_API_TOKEN="$(rand_token)"
-  fi
-
 
   if $INTERACTIVE && [[ -n "$TTY" ]] && ! $ASSUME_YES; then
-    ask NODE_NAME "Node name" "$NODE_NAME"
-    ask ZONE "Zone (optional — e.g. east, west, us-east)" "${ZONE:-}"
-    ask WG_ENDPOINT_HOST "Public endpoint IP" "$WG_ENDPOINT_HOST"
-    ask GATEWAY_URL "Gateway URL" "$GATEWAY_URL"
-  else
-    ok "Node name: $NODE_NAME"
-    ok "Endpoint host: $WG_ENDPOINT_HOST"
-    ok "Gateway: $GATEWAY_URL"
+    local gw="${GATEWAY_URL:-$DEFAULT_GATEWAY_URL}"
+    ask gw "Gateway URL (off for none)" "$gw"
+    if [[ "$gw" != "${GATEWAY_URL:-$DEFAULT_GATEWAY_URL}" ]]; then
+      GATEWAY_URL="$gw"; GIVEN_KEYS+=(GATEWAY_URL)
+    fi
   fi
-
-  EREBRUS_NETWORK_PROFILE=bridge
-  EREBRUS_ACCESS="${ACCESS:-private}"
-
+  ok "Gateway: ${GATEWAY_URL:-$DEFAULT_GATEWAY_URL}"
+  ok "Public address, region, name and NAT: worked out by the node at startup"
   ok "Stealth carriers: VLESS+REALITY ${STEALTH_TCP_PORT}/tcp · Hysteria2 ${STEALTH_UDP_PORT}/udp"
 }
 
@@ -573,6 +563,42 @@ ensure_mnemonic() {
   ok "Node identity generated (12-word recovery phrase). It is saved securely — BACK IT UP."
 }
 
+# The settings this run writes to .env, as KEY<US>VALUE lines.
+env_updates() {
+  local us=$'\x1f'
+  printf '%s%s%s\n' MNEMONIC "$us" "$MNEMONIC"
+  printf '%s%s%s\n' EREBRUS_NODE_REGISTRATION_TOKEN "$us" "$EREBRUS_NODE_REGISTRATION_TOKEN"
+  printf '%s%s%s\n' EREBRUS_IMAGE "$us" "$EREBRUS_IMAGE"
+  if [[ -n "${ACCESS:-}" ]] && given EREBRUS_ACCESS; then printf '%s%s%s\n' EREBRUS_ACCESS "$us" "$ACCESS"; fi
+  if [[ "${PROFILE:-standard}" != "standard" ]] || given EREBRUS_PROFILE; then
+    printf '%s%s%s\n' EREBRUS_PROFILE "$us" "${PROFILE:-standard}"
+  fi
+  if [[ "${PROFILE:-standard}" == "shield" ]]; then
+    # The node defaults the user to admin; the password is generated once.
+    if [[ "$SHIELD_ADMIN_USER" != "admin" ]]; then printf '%s%s%s\n' SHIELD_ADMIN_USER "$us" "$SHIELD_ADMIN_USER"; fi
+    printf '%s%s%s\n' SHIELD_ADMIN_PASSWORD "$us" "$SHIELD_ADMIN_PASSWORD"
+  fi
+  if [[ "$DROP" == "true" ]] || given DROP_ENABLED; then printf '%s%s%s\n' DROP_ENABLED "$us" "$DROP"; fi
+  given DROP_STORAGE_MAX && printf '%s%s%s\n' DROP_STORAGE_MAX "$us" "$DROP_STORAGE_MAX"
+  given DROP_SWARM_PORT && printf '%s%s%s\n' DROP_SWARM_PORT "$us" "$DROP_SWARM_PORT"
+  given DROP_WEBUI_ENABLED && printf '%s%s%s\n' DROP_WEBUI_ENABLED "$us" "$DROP_WEBUI_ENABLED"
+  if [[ "${CHAIN_REGISTRATION:-off}" == "on" ]] || given CHAIN_REGISTRATION; then
+    printf '%s%s%s\n' CHAIN_REGISTRATION "$us" "${CHAIN_REGISTRATION:-off}"
+  fi
+  given GATEWAY_URL && printf '%s%s%s\n' GATEWAY_URL "$us" "$GATEWAY_URL"
+  given HTTP_PORT && printf '%s%s%s\n' HTTP_PORT "$us" "$HTTP_PORT"
+  given WG_ENDPOINT_PORT && printf '%s%s%s\n' WG_ENDPOINT_PORT "$us" "$WG_PORT"
+  given STEALTH_TCP_PORT && printf '%s%s%s\n' STEALTH_TCP_PORT "$us" "$STEALTH_TCP_PORT"
+  given STEALTH_UDP_PORT && printf '%s%s%s\n' STEALTH_UDP_PORT "$us" "$STEALTH_UDP_PORT"
+  given P2P_ENABLED && printf '%s%s%s\n' P2P_ENABLED "$us" "$P2P_ENABLED"
+  given P2P_LISTEN_PORT && printf '%s%s%s\n' P2P_LISTEN_PORT "$us" "$P2P_PORT"
+  return 0
+}
+
+# write_env_file creates .env with the required settings, or merges this run's
+# settings into an existing one: matching lines are replaced, new keys are
+# appended and every other line is kept. The previous file is saved as
+# .env.bak. Both stay owner-only.
 write_env_file() {
   local f="$1"
   run mkdir -p "$(dirname "$f")"
@@ -583,98 +609,40 @@ write_env_file() {
     SHIELD_ADMIN_USER="${SHIELD_ADMIN_USER:-admin}"
     SHIELD_ADMIN_PASSWORD="${SHIELD_ADMIN_PASSWORD:-$(rand_token)}"
   fi
-  WG_IPv4_SUBNET="${WG_IPv4_SUBNET:-100.64.0.1/24}"
-  WG_IPv6_SUBNET="${WG_IPv6_SUBNET:-fd00:64:64::1/64}"
-  # mktemp creates the file owner-only before it receives any credentials.
   (
-    local tmp
+    local tmp upd
     tmp="$(run mktemp -- "${f}.tmp.XXXXXXXX")" || exit 1
-    trap 'run rm -f -- "$tmp"' EXIT
-    run chmod 600 "$tmp" || exit 1
-    run tee "$tmp" >/dev/null <<EOF || exit 1
-# Erebrus v2 node — generated $(date '+%F %T')
-# See .env.example in the repo for field documentation.
-RUNTYPE=release
-EREBRUS_IMAGE=${EREBRUS_IMAGE}
-EREBRUS_PROFILE=${PROFILE:-standard}
-EREBRUS_ACCESS=${EREBRUS_ACCESS:-private}
-EREBRUS_NETWORK_PROFILE=${EREBRUS_NETWORK_PROFILE:-bridge}
-SENTINEL_IMAGE=ghcr.io/netsepio/erebrus-sentinel:latest
-SERVER=0.0.0.0
-HTTP_PORT=${HTTP_PORT}
-NODE_NAME=${NODE_NAME}
-REGION=${REGION}
-ZONE=${ZONE}
-MNEMONIC=${MNEMONIC}
-NODE_API_TOKEN=${NODE_API_TOKEN}
-NODE_KEY=${NODE_KEY:-${NODE_API_TOKEN}}
-GATEWAY_URL=${GATEWAY_URL}
-GATEWAY_AUTO_REGISTER=true
-P2P_LISTEN_PORT=${P2P_PORT}
-EREBRUS_NODE_REGISTRATION_TOKEN=${EREBRUS_NODE_REGISTRATION_TOKEN}
-WALLET_CHAIN=SOLANA
-
-# WireGuard
-WG_CONF_DIR=/etc/wireguard
-WG_INTERFACE_NAME=wg0
-WG_ENDPOINT_HOST=${WG_ENDPOINT_HOST}
-WG_ENDPOINT_PORT=${WG_PORT}
-WG_IPv4_SUBNET=${WG_IPv4_SUBNET}
-WG_IPv6_SUBNET=${WG_IPv6_SUBNET}
-WG_DNS=1.1.1.1
-WG_NAT_IFACE=eth0
-# PostUp/PostDown are derived at runtime from the subnets above unless set.
-
-# Stealth carriers (sing-box)
-ENABLE_STEALTH=${ENABLE_STEALTH}
-STEALTH_TCP_PORT=${STEALTH_TCP_PORT}
-STEALTH_UDP_PORT=${STEALTH_UDP_PORT}
-REALITY_SERVER_NAMES=${REALITY_SERVER_NAMES}
-HYSTERIA2_OBFS_PASSWORD=${HYSTERIA2_OBFS_PASSWORD}
-
-# Optional Drop/Kubo storage
-DROP_ENABLED=${DROP}
-DROP_STORAGE_MAX=${DROP_STORAGE_MAX}
-DROP_SWARM_PORT=${DROP_SWARM_PORT}
-DROP_WEBUI_ENABLED=${DROP_WEBUI_ENABLED}
-
-# Profile / firewall wiring
-$(profile_env_block)
-
-# State
-STATE_DIR=${STATE_DIR}
-CHAIN_REGISTRATION=${CHAIN_REGISTRATION:-off}
-EOF
+    upd="$(run mktemp -- "${f}.upd.XXXXXXXX")" || { run rm -f -- "$tmp"; exit 1; }
+    trap 'run rm -f -- "$tmp" "$upd"' EXIT
+    run chmod 600 "$tmp" "$upd" || exit 1
+    env_updates | run tee "$upd" >/dev/null || exit 1
+    if run test -f "$f"; then
+      run cp -p -- "$f" "${f}.bak" || exit 1
+      run chmod 600 "${f}.bak" || exit 1
+    else
+      printf '# Erebrus node — written by install.sh %s\n# Every other setting has a default or is derived by the node; see .env.example.\n' \
+        "$(date '+%F %T')" | run tee "$tmp" >/dev/null || exit 1
+    fi
+    # awk reads values from the file literally: no escape or shell expansion.
+    run awk -F $'\x1f' '
+      FNR == NR { i = index($0, FS); k = substr($0, 1, i - 1); val[k] = substr($0, i + 1); order[++n] = k; next }
+      {
+        line = $0; sub(/\r$/, "", line)
+        eq = index(line, "=")
+        if (eq > 0) {
+          k = substr(line, 1, eq - 1)
+          if (k in val) {
+            if (!(k in done)) { print k "=" val[k]; done[k] = 1 }
+            next
+          }
+        }
+        print line
+      }
+      END { for (j = 1; j <= n; j++) if (!(order[j] in done)) print order[j] "=" val[order[j]] }
+    ' "$upd" "$(run test -f "$f" && echo "$f" || echo /dev/null)" | run tee -a "$tmp" >/dev/null || exit 1
     run mv -fT -- "$tmp" "$f" || exit 1
   ) || return 1
   ok "Wrote config: $f"
-}
-
-profile_env_block() {
-  case "${PROFILE:-standard}" in
-    shield)
-      cat <<PEOF
-FIREWALL_PROVIDER=adguard_home
-FIREWALL_DNS_ADDR=adguardhome:53
-SHIELD_ADMIN_URL=http://adguardhome:3000
-SHIELD_ADMIN_USER=${SHIELD_ADMIN_USER:-admin}
-SHIELD_ADMIN_PASSWORD=${SHIELD_ADMIN_PASSWORD}
-SHIELD_UPSTREAM_DNS=1.1.1.1,1.0.0.1
-WG_DNS=${WG_IPv4_SUBNET%%/*}
-PEOF
-      ;;
-    sentinel)
-      cat <<PEOF
-FIREWALL_PROVIDER=unbound_erebrus
-FIREWALL_DNS_ADDR=erebrus-sentinel:53
-SENTINEL_API_URL=http://erebrus-sentinel:8788
-WG_DNS=${WG_IPv4_SUBNET%%/*}
-PEOF
-      ;;
-    *)
-      echo "FIREWALL_PROVIDER=none"
-      ;;
-  esac
 }
 
 install_compose_file() {
@@ -721,6 +689,14 @@ install_drop_files() {
 # ---------------------------------------------------------------------------
 # Firewall
 # ---------------------------------------------------------------------------
+# libp2p/DHT is opt-in (P2P_ENABLED); its port stays closed otherwise.
+p2p_enabled() {
+  case "$(echo "${P2P_ENABLED:-false}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on|enabled) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 open_firewall() {
   if command -v ufw >/dev/null 2>&1 && run ufw status >/dev/null 2>&1; then
     info "Opening ports via ufw…"
@@ -728,7 +704,7 @@ open_firewall() {
     run ufw allow "${STEALTH_TCP_PORT}/tcp" >>"$LOG_FILE" 2>&1 || true
     run ufw allow "${WG_PORT}/udp"    >>"$LOG_FILE" 2>&1 || true
     run ufw allow "${STEALTH_UDP_PORT}/udp"   >>"$LOG_FILE" 2>&1 || true
-    run ufw allow "${P2P_PORT}/tcp" >>"$LOG_FILE" 2>&1 || true
+    if p2p_enabled; then run ufw allow "${P2P_PORT}/tcp" >>"$LOG_FILE" 2>&1 || true; fi
     if [[ "$DROP" == "true" ]]; then
       run ufw allow "${DROP_SWARM_PORT}/tcp" >>"$LOG_FILE" 2>&1 || true
       run ufw allow "${DROP_SWARM_PORT}/udp" >>"$LOG_FILE" 2>&1 || true
@@ -740,7 +716,7 @@ open_firewall() {
     run firewall-cmd --permanent --add-port="${STEALTH_TCP_PORT}/tcp" >>"$LOG_FILE" 2>&1 || true
     run firewall-cmd --permanent --add-port="${WG_PORT}/udp"    >>"$LOG_FILE" 2>&1 || true
     run firewall-cmd --permanent --add-port="${STEALTH_UDP_PORT}/udp"   >>"$LOG_FILE" 2>&1 || true
-    run firewall-cmd --permanent --add-port="${P2P_PORT}/tcp" >>"$LOG_FILE" 2>&1 || true
+    if p2p_enabled; then run firewall-cmd --permanent --add-port="${P2P_PORT}/tcp" >>"$LOG_FILE" 2>&1 || true; fi
     if [[ "$DROP" == "true" ]]; then
       run firewall-cmd --permanent --add-port="${DROP_SWARM_PORT}/tcp" >>"$LOG_FILE" 2>&1 || true
       run firewall-cmd --permanent --add-port="${DROP_SWARM_PORT}/udp" >>"$LOG_FILE" 2>&1 || true
@@ -749,7 +725,8 @@ open_firewall() {
     ok "firewalld rules added."
   else
     warn "No ufw/firewalld detected. Ensure these are open in your cloud security group:"
-    warn "  ${HTTP_PORT}/tcp, ${STEALTH_TCP_PORT}/tcp, ${WG_PORT}/udp, ${STEALTH_UDP_PORT}/udp, ${P2P_PORT}/tcp"
+    warn "  ${HTTP_PORT}/tcp, ${STEALTH_TCP_PORT}/tcp, ${WG_PORT}/udp, ${STEALTH_UDP_PORT}/udp"
+    if p2p_enabled; then warn "  libp2p: ${P2P_PORT}/tcp"; fi
     if [[ "$DROP" == "true" ]]; then
       warn "  Drop swarm: ${DROP_SWARM_PORT}/tcp and ${DROP_SWARM_PORT}/udp"
     fi
@@ -796,8 +773,11 @@ install_docker_mode() {
     fi
     info "Building node image (includes -tags ${BUILD_TAGS})…"
     install_compose_file "$INSTALL_DIR/docker-compose.yml"
-    ( cd "$INSTALL_DIR" && run docker build -f docker/erebrus-node.Dockerfile -t "$EREBRUS_IMAGE" . >>"$LOG_FILE" 2>&1 ) || \
-      ( cd "$INSTALL_DIR" && run docker build -t "$EREBRUS_IMAGE" . >>"$LOG_FILE" 2>&1 ) || die "image build failed"
+    # .dockerignore keeps .git and the operator's .env out of the build context.
+    local version
+    version="2.0.0-$(run git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || echo dev)"
+    ( cd "$INSTALL_DIR" && run docker build --build-arg "VERSION=${version}" -f docker/erebrus-node.Dockerfile -t "$EREBRUS_IMAGE" . >>"$LOG_FILE" 2>&1 ) || \
+      ( cd "$INSTALL_DIR" && run docker build --build-arg "VERSION=${version}" -t "$EREBRUS_IMAGE" . >>"$LOG_FILE" 2>&1 ) || die "image build failed"
   else
     run mkdir -p "$INSTALL_DIR"
   fi
@@ -856,27 +836,31 @@ validate_and_summary() {
   if [[ -n "$out" ]]; then
     ok "Node is up."
     echo "$out" | python3 -m json.tool 2>/dev/null || echo "$out"
-    if [[ -n "${GATEWAY_URL:-}" ]]; then
-      if curl -fsS --max-time 6 "${GATEWAY_URL%/}/healthz" >/dev/null 2>&1; then
-        ok "Gateway reachable at ${GATEWAY_URL}"
-      else
-        warn "Gateway not reachable at ${GATEWAY_URL} — control plane may stay offline"
-      fi
-    fi
+    local gw="${GATEWAY_URL-$DEFAULT_GATEWAY_URL}"
+    case "$gw" in
+      ""|off|none|disabled) ;;
+      *)
+        if curl -fsS --max-time 6 "${gw%/}/healthz" >/dev/null 2>&1; then
+          ok "Gateway reachable at ${gw}"
+        else
+          warn "Gateway not reachable at ${gw} — the node keeps retrying registration"
+        fi
+        ;;
+    esac
   else
     warn "Node did not answer on :${HTTP_PORT} yet. Check logs:"
     echo "    cd $INSTALL_DIR && docker compose logs -f"
   fi
 
   echo
-  echo -e "${C_BOLD}${C_G}Erebrus node installed (profile=${PROFILE:-standard}, access=${EREBRUS_ACCESS}).${C_RESET}"
-  local api_host="$WG_ENDPOINT_HOST"
+  echo -e "${C_BOLD}${C_G}Erebrus node installed (profile=${PROFILE:-standard}, access=${ACCESS:-set by the registration token}).${C_RESET}"
+  local api_host="${WG_ENDPOINT_HOST:-$PUBLIC_IP}"
   [[ "$api_host" == *:* && "$api_host" != \[*\] ]] && api_host="[$api_host]"
   echo "  REST API : https://${api_host}:${HTTP_PORT}/api/v2/status"
-  echo "  WireGuard: ${WG_ENDPOINT_HOST}:${WG_PORT}/udp"
+  echo "  WireGuard: ${WG_ENDPOINT_HOST:-$PUBLIC_IP}:${WG_PORT}/udp"
   echo "  Stealth  : VLESS+REALITY :${STEALTH_TCP_PORT}/tcp · Hysteria2 :${STEALTH_UDP_PORT}/udp"
-  echo "  P2P      : ${WG_ENDPOINT_HOST}:${P2P_PORT}/tcp"
-  echo "  Node API key: see NODE_KEY in $INSTALL_DIR/.env"
+  if p2p_enabled; then echo "  P2P      : ${WG_ENDPOINT_HOST:-$PUBLIC_IP}:${P2P_PORT}/tcp"; fi
+  echo "  Settings : derived values and their sources are under \"derived\" in the status above"
   echo "  Verify   : docker exec $container /app/erebrus status"
   if [[ "$DROP" == "true" ]]; then
     echo "  Drop     : ${DROP_STATE} (gateway-only file access; swarm ${DROP_SWARM_PORT}/tcp+udp)"
@@ -888,7 +872,8 @@ validate_and_summary() {
   else
     echo "  Manage   : cd $INSTALL_DIR && docker compose [logs -f|restart|down]"
   fi
-  echo "  Config   : $INSTALL_DIR/.env"
+  echo "  Upgrade  : cd $INSTALL_DIR && docker compose pull && docker compose up -d"
+  echo "  Config   : $INSTALL_DIR/.env (re-running the installer keeps it)"
   echo
   echo -e "${C_Y}Back up your node identity (12-word phrase) — it cannot be recovered.${C_RESET}"
 }
@@ -900,7 +885,6 @@ main() {
   banner
   require_root
   detect_platform
-  PROFILE="${PROFILE:-standard}"
   ensure_required_inputs
   choose_profile
   choose_drop

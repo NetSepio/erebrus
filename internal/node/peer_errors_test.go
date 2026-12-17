@@ -118,6 +118,23 @@ func TestPaddedKeysAreStoredTrimmed(t *testing.T) {
 	if len(peers) != 2 {
 		t.Fatalf("%d peers stored, want 2 (a padded key re-registered as a new peer)", len(peers))
 	}
+	// ND-04 (D1): the row moved to the new id, so deleting the new id
+	// removes the tunnel and deleting the old one cannot.
+	if _, err := f.st.GetPeer(ctx, "padded"); err == nil {
+		t.Fatal("old id still holds the key")
+	}
+	if err := f.svc.DeletePeer(ctx, "padded"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.ctrl.installedPSK(pub); !ok {
+		t.Fatal("deleting the old id removed the re-keyed peer")
+	}
+	if err := f.svc.DeletePeer(ctx, "padded-again"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.ctrl.installedPSK(pub); ok {
+		t.Fatal("deleting the new id left the tunnel installed")
+	}
 }
 
 func TestReleasePeerRoutesRequireTheirSignedPurpose(t *testing.T) {

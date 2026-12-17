@@ -1,0 +1,27 @@
+# Keep the build context to sources (ND-12): no git history, no local
+# binaries and never an operator's .env (installer source builds run inside
+# the install directory).
+.git
+.github
+.gitbook
+.build
+.idea
+.vscode
+.DS_Store
+**/.DS_Store
+.env
+.env.*
+!.env.example
+*.env
+/erebrus
+/erebrus-node
+/erebrus-sentinel
+/erebrus-linux-*
+/bin
+/dist
+*.test
+*.out
+*.db
+*.db-*
+agents.json
+/characters
