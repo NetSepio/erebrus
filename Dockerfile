@@ -2,7 +2,7 @@
 # syntax=docker/dockerfile:1
 # Builds natively on the build host and cross-compiles for TARGETARCH, so
 # multi-arch images need no emulation. The binary is pure Go.
-FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine3.23 AS build-app
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine3.24 AS build-app
 WORKDIR /app
 COPY go.mod go.sum ./
 COPY third_party/sing-vmess/go.mod ./third_party/sing-vmess/
