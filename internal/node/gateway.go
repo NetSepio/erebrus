@@ -200,6 +200,7 @@ func (g *GatewayBridge) BuildHeartbeat(status string) gatewayclient.Heartbeat {
 			versions["kubo"] = snapshot.KuboVersion
 		}
 	}
+	services := g.serviceSnapshot()
 	return gatewayclient.Heartbeat{
 		TS:     time.Now().Unix(),
 		Status: status,
@@ -213,10 +214,11 @@ func (g *GatewayBridge) BuildHeartbeat(status string) gatewayclient.Heartbeat {
 			RxBytes:           live.RxBytes,
 			TxBytes:           live.TxBytes,
 		},
-		Speedtest: g.cachedSpeedtest(),
-		Versions:  versions,
-		Services:  g.serviceSnapshot(),
-		Drop:      dropStatus,
+		Speedtest:    g.cachedSpeedtest(),
+		Versions:     versions,
+		Services:     services,
+		Capabilities: &gatewayclient.Capabilities{Services: map[string]string{"vpn": services["vpn"]}},
+		Drop:         dropStatus,
 	}
 }
 

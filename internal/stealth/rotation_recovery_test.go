@@ -16,7 +16,7 @@ import (
 // carrier that was not listening at all, and only a process restart fixed it.
 func TestRotateRealityRecoversAfterAFailedRestart(t *testing.T) {
 	ctx := context.Background()
-	vp, hp := freePort(t), freePort(t)
+	vp, hp := freePort(t), freeUDPPort(t)
 	m := New(testConfig(vp, hp), newMemStore())
 	if err := m.Init(ctx); err != nil {
 		t.Fatalf("init: %v", err)
@@ -68,7 +68,7 @@ func TestRotateRealityRecoversAfterAFailedRestart(t *testing.T) {
 // rotation would quietly start a listener the operator had stopped.
 func TestRotateAfterCloseStaysDown(t *testing.T) {
 	ctx := context.Background()
-	vp, hp := freePort(t), freePort(t)
+	vp, hp := freePort(t), freeUDPPort(t)
 	m := New(testConfig(vp, hp), newMemStore())
 	if err := m.Init(ctx); err != nil {
 		t.Fatalf("init: %v", err)
@@ -113,7 +113,7 @@ func waitListening(t *testing.T, port int) net.Conn {
 // blocked clients the grace window exists for.
 func TestRotationKeepsTheLastServedDescriptor(t *testing.T) {
 	ctx := context.Background()
-	vp, hp := freePort(t), freePort(t)
+	vp, hp := freePort(t), freeUDPPort(t)
 	m := New(testConfig(vp, hp), newMemStore())
 	if err := m.Init(ctx); err != nil {
 		t.Fatalf("init: %v", err)
@@ -171,7 +171,7 @@ func TestRotationKeepsTheLastServedDescriptor(t *testing.T) {
 // clients are holding, inside its grace window.
 func TestServedDescriptorSurvivesARestart(t *testing.T) {
 	ctx := context.Background()
-	vp, hp := freePort(t), freePort(t)
+	vp, hp := freePort(t), freeUDPPort(t)
 	cfg, st := testConfig(vp, hp), newMemStore()
 
 	first := New(cfg, st)
@@ -243,7 +243,7 @@ func TestServedDescriptorSurvivesARestart(t *testing.T) {
 // window was still open, which is exactly the lockout the window prevents.
 func TestRotationWithoutAListenerKeepsTheServedDescriptor(t *testing.T) {
 	ctx := context.Background()
-	vp, hp := freePort(t), freePort(t)
+	vp, hp := freePort(t), freeUDPPort(t)
 	cfg, st := testConfig(vp, hp), newMemStore()
 
 	// The node process: it serves a descriptor, then goes away.

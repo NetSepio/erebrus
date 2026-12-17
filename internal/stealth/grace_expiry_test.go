@@ -32,7 +32,7 @@ func (m *Manager) liveInstance() any {
 // gone.
 func TestRetiredDescriptorExpiresOnTheRunningListener(t *testing.T) {
 	ctx := context.Background()
-	vp, hp := freePort(t), freePort(t)
+	vp, hp := freePort(t), freeUDPPort(t)
 	m := New(testConfig(vp, hp), newMemStore())
 	if err := m.Init(ctx); err != nil {
 		t.Fatalf("init: %v", err)

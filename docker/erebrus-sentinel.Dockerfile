@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine3.23 AS build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine3.23 AS build
 WORKDIR /app
 COPY go.mod go.sum ./
+COPY third_party/sing-vmess/go.mod ./third_party/sing-vmess/
 RUN go mod download
 COPY . .
 ARG TARGETOS=linux

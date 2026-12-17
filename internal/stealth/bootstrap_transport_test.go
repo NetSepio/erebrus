@@ -49,7 +49,7 @@ func TestBootstrapRealityTransport(t *testing.T) {
 	handshake.StartTLS()
 	defer handshake.Close()
 
-	cfg := testConfig(freePort(t), freePort(t))
+	cfg := testConfig(freePort(t), freeUDPPort(t))
 	cfg.RealityServerNames = []string{"cover.example"}
 	cfg.RealityHandshakeServer = handshake.Listener.Addr().String()
 	cfg.GatewayURL = "https://gateway.example"

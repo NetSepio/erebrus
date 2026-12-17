@@ -173,7 +173,7 @@ their v2.0 meaning.
 ### `services.vpn` states (node → gateway)
 
 `services.vpn` in `hello` and `heartbeat`, and `capabilities.services.vpn` in
-`hello`, carry the live VPN state:
+both messages, carry the live VPN state:
 
 ```text
 active | degraded | down

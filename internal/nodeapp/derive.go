@@ -146,7 +146,7 @@ func lookupWhoami(ctx context.Context, cfg *config.Config, st *store.Store, requ
 	stored.IP, _ = st.GetSetting(ctx, settingDerivedHost)
 	stored.Country, _ = st.GetSetting(ctx, settingDerivedCountry)
 	stored.City, _ = st.GetSetting(ctx, settingDerivedCity)
-	haveStored := stored.IP != ""
+	haveStored := stored.IP != "" && (cfg.RunType == "debug" || publicWhoamiIP(stored.IP))
 
 	delay := whoamiBaseDelay
 	for attempt := 1; ; attempt++ {

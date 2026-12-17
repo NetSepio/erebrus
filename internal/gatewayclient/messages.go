@@ -174,13 +174,14 @@ type Speedtest struct {
 
 // Heartbeat is sent every heartbeat_interval_sec.
 type Heartbeat struct {
-	TS        int64             `json:"ts"`
-	Status    string            `json:"status"` // online | draining
-	Load      Load              `json:"load"`
-	Speedtest Speedtest         `json:"speedtest"`
-	Versions  map[string]string `json:"versions"`
-	Services  map[string]string `json:"services,omitempty"`
-	Drop      *DropStatus       `json:"drop,omitempty"`
+	Capabilities *Capabilities     `json:"capabilities,omitempty"`
+	TS           int64             `json:"ts"`
+	Status       string            `json:"status"` // online | draining
+	Load         Load              `json:"load"`
+	Speedtest    Speedtest         `json:"speedtest"`
+	Versions     map[string]string `json:"versions"`
+	Services     map[string]string `json:"services,omitempty"`
+	Drop         *DropStatus       `json:"drop,omitempty"`
 }
 
 // DropStatus reports Kubo health and capacity to the gateway.

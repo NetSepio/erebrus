@@ -235,7 +235,7 @@ func (g *gatewayRuntime) refreshToken(ctx context.Context) (string, error) {
 // restart; an explicit WG_ENDPOINT_HOST is only warned about.
 func (g *gatewayRuntime) checkObservedIP(ctx context.Context, where, observed string) {
 	ip := net.ParseIP(observed)
-	if ip == nil || sameHost(g.cfg.WGEndpointHost, ip) {
+	if ip == nil || (g.cfg.RunType != "debug" && !publicWhoamiIP(observed)) || sameHost(g.cfg.WGEndpointHost, ip) {
 		return
 	}
 	if hostDerived(g.cfg) {
