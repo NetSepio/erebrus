@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"net"
+	"time"
 
 	"github.com/NetSepio/erebrus/internal/netcidr"
 )
@@ -62,7 +64,43 @@ func txAllocateIP(ctx context.Context, tx *sql.Tx, subnet string) (string, error
 		}
 		return addr + "/32", nil
 	}
-	return "", ErrSubnetExhausted
+	return txReclaimExpiredIP(ctx, tx, ipnet)
+}
+
+// txReclaimExpiredIP frees the address of the peer that expired longest ago,
+// deleting its row, when the pool has no unused address left. An expired peer
+// has no tunnel; the gateway provisions it again if it is renewed.
+func txReclaimExpiredIP(ctx context.Context, tx *sql.Tx, ipnet *net.IPNet) (string, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, wg_allowed_ip FROM peers WHERE expires_at > 0 AND expires_at <= ? ORDER BY expires_at ASC`,
+		time.Now().Unix())
+	if err != nil {
+		return "", err
+	}
+	var id, addr string
+	for rows.Next() {
+		var cidr string
+		if err := rows.Scan(&id, &cidr); err != nil {
+			rows.Close()
+			return "", err
+		}
+		if ip, _, err := net.ParseCIDR(cidr); err == nil && ipnet.Contains(ip) && !netcidr.SkipIPv4Host(ip) {
+			addr = ip.String() + "/32"
+			break
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if addr == "" {
+		return "", ErrSubnetExhausted
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM peers WHERE id = ?`, id); err != nil {
+		return "", err
+	}
+	slog.Info("reclaimed the address of an expired peer", "peer", id, "addr", addr)
+	return addr, nil
 }
 
 func cloneIP(ip net.IP) net.IP {

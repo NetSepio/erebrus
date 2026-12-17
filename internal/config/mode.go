@@ -12,6 +12,9 @@ type RuntimeMode string
 const (
 	ModePrivate RuntimeMode = "private" // operator + org members; not in public directory
 	ModePublic  RuntimeMode = "public"  // listed in public directory
+	// ModeFromToken means EREBRUS_ACCESS is not set: the node sends an empty
+	// access_mode and the gateway applies the registration token's mode.
+	ModeFromToken RuntimeMode = ""
 )
 
 // NetworkProfile describes Docker container networking.
@@ -104,7 +107,7 @@ func parseAccess(raw string) (RuntimeMode, []string, error) {
 	var warnings []string
 	switch raw {
 	case "":
-		return ModePublic, warnings, nil
+		return ModeFromToken, warnings, nil
 	case string(ModePrivate):
 		return ModePrivate, warnings, nil
 	case string(ModePublic):
@@ -139,10 +142,19 @@ func (m ModeSettings) IsPublic() bool { return m.RuntimeMode == ModePublic }
 // IsGateway is deprecated; use IsPublic.
 func (m ModeSettings) IsGateway() bool { return m.IsPublic() }
 
-// GatewayAccessMode maps local access policy to gateway public|private.
+// AccessSet reports whether EREBRUS_ACCESS chose the access mode. When it did
+// not, the registration token decides on the gateway.
+func (m ModeSettings) AccessSet() bool { return m.RuntimeMode != ModeFromToken }
+
+// GatewayAccessMode maps local access policy to the gateway's public|private,
+// or "" when the registration token decides.
 func (m ModeSettings) GatewayAccessMode() string {
-	if m.RuntimeMode == ModePublic {
+	switch m.RuntimeMode {
+	case ModePublic:
 		return "public"
+	case ModePrivate:
+		return "private"
+	default:
+		return ""
 	}
-	return "private"
 }

@@ -1,4 +1,5 @@
 # Default single-node stack. For Shield/Sentinel use deploy/compose/{shield,sentinel}.yml
+# Upgrade: docker compose pull && docker compose up -d
 services:
   erebrus-node:
     image: ${EREBRUS_IMAGE:-ghcr.io/netsepio/erebrus:latest}
@@ -15,75 +16,21 @@ services:
       - net.ipv4.ip_forward=1
       - net.ipv6.conf.all.disable_ipv6=0
       - net.ipv6.conf.all.forwarding=1
+    # The node reads its settings from .env; anything not set there takes the
+    # binary's default (see .env.example). Only MNEMONIC and
+    # EREBRUS_NODE_REGISTRATION_TOKEN are required.
+    env_file:
+      - .env
     environment:
-      # Docker injects env from --env-file; LOAD_CONFIG_FILE skips godotenv inside the binary.
+      # Settings come from env_file; LOAD_CONFIG_FILE skips godotenv inside the binary.
       LOAD_CONFIG_FILE: "TRUE"
-      RUNTYPE: "${RUNTYPE:-release}"
-      EREBRUS_PROFILE: "${EREBRUS_PROFILE:-standard}"
-      FIREWALL_PROVIDER: "${FIREWALL_PROVIDER:-none}"
-      FIREWALL_DNS_ADDR: "${FIREWALL_DNS_ADDR:-}"
-      SHIELD_ADMIN_URL: "${SHIELD_ADMIN_URL:-}"
-      SENTINEL_API_URL: "${SENTINEL_API_URL:-}"
-      EREBRUS_ACCESS: "${EREBRUS_ACCESS:-private}"
-      EREBRUS_NETWORK_PROFILE: "${EREBRUS_NETWORK_PROFILE:-bridge}"
-      SERVER: "${SERVER:-0.0.0.0}"
-      HTTP_PORT: "${HTTP_PORT:-9080}"
-      NODE_NAME: "${NODE_NAME:-erebrus-node}"
-      REGION: "${REGION:-unknown}"
-      ZONE: "${ZONE:-}"
-      MNEMONIC: "${MNEMONIC}"
-      WG_ENDPOINT_HOST: "${WG_ENDPOINT_HOST}"
-      NODE_API_TOKEN: "${NODE_API_TOKEN:-}"
-      NODE_KEY: "${NODE_KEY:-${NODE_API_TOKEN:-}}"
-      GATEWAY_URL: "${GATEWAY_URL:-}"
-      GATEWAY_AUTO_REGISTER: "${GATEWAY_AUTO_REGISTER:-true}"
-      GATEWAY_PUBLIC_KEY: "${GATEWAY_PUBLIC_KEY:-}"
-      EREBRUS_NODE_REGISTRATION_TOKEN: "${EREBRUS_NODE_REGISTRATION_TOKEN:-${EREBRUS_ORG_ENROLLMENT_SECRET:-}}"
-      WALLET_CHAIN: "${WALLET_CHAIN:-SOLANA}"
-      AUTH_EULA: "${AUTH_EULA:-I accept the Erebrus Terms of Service https://erebrus.network/terms.}"
-      API_PUBLIC_URL: "${API_PUBLIC_URL:-}"
-      NODE_ID: "${NODE_ID:-}"
-      NODE_TOKEN: "${NODE_TOKEN:-}"
-      GATEWAY_PEER_MULTIADDR: "${GATEWAY_PEER_MULTIADDR:-}"
-      P2P_LISTEN_PORT: "${P2P_LISTEN_PORT:-9002}"
-      # WireGuard
-      WG_CONF_DIR: "${WG_CONF_DIR:-/etc/wireguard}"
-      WG_INTERFACE_NAME: "${WG_INTERFACE_NAME:-wg0}"
-      WG_ENDPOINT_PORT: "${WG_ENDPOINT_PORT:-51820}"
-      WG_IPv4_SUBNET: "${WG_IPv4_SUBNET:-100.64.0.1/24}"
-      WG_IPv6_SUBNET: "${WG_IPv6_SUBNET:-fd00:64:64::1/64}"
-      WG_DNS: "${WG_DNS:-1.1.1.1}"
-      WG_NAT_IFACE: "${WG_NAT_IFACE:-eth0}"
-      WG_POST_UP: "${WG_POST_UP:-}"
-      WG_POST_DOWN: "${WG_POST_DOWN:-}"
-      # Stealth carriers (sing-box)
-      ENABLE_STEALTH: "${ENABLE_STEALTH:-true}"
-      STEALTH_TCP_PORT: "${STEALTH_TCP_PORT:-443}"
-      STEALTH_UDP_PORT: "${STEALTH_UDP_PORT:-443}"
-      REALITY_SERVER_NAMES: "${REALITY_SERVER_NAMES:-www.microsoft.com}"
-      REALITY_HANDSHAKE_SERVER: "${REALITY_HANDSHAKE_SERVER:-}"
-      HYSTERIA2_OBFS_PASSWORD: "${HYSTERIA2_OBFS_PASSWORD:-}"
-      ENABLE_TUIC: "${ENABLE_TUIC:-false}"
-      # Private DNS
-      PRIVATE_DNS_ENABLED: "${PRIVATE_DNS_ENABLED:-false}"
-      PRIVATE_DNS_DOMAIN: "${PRIVATE_DNS_DOMAIN:-ere}"
-      PRIVATE_DNS_ADDR: "${PRIVATE_DNS_ADDR:-}"
-      UPSTREAM_DNS: "${UPSTREAM_DNS:-1.1.1.1}"
-      DNS_QUERY_LOGS: "${DNS_QUERY_LOGS:-false}"
-      # State + registrar
-      STATE_DIR: "${STATE_DIR:-/var/lib/erebrus}"
-      CHAIN_REGISTRATION: "${CHAIN_REGISTRATION:-off}"
-      # Optional Drop/Kubo sidecar
-      DROP_ENABLED: "${DROP_ENABLED:-false}"
-      DROP_STORAGE_MAX: "${DROP_STORAGE_MAX:-10GB}"
-      DROP_SWARM_PORT: "${DROP_SWARM_PORT:-4001}"
-      DROP_WEBUI_ENABLED: "${DROP_WEBUI_ENABLED:-false}"
     ports:
       - "${HTTP_PORT:-9080}:${HTTP_PORT:-9080}/tcp"
       - "${WG_ENDPOINT_PORT:-51820}:${WG_ENDPOINT_PORT:-51820}/udp"
       - "${STEALTH_TCP_PORT:-443}:${STEALTH_TCP_PORT:-443}/tcp"
       - "${STEALTH_UDP_PORT:-443}:${STEALTH_UDP_PORT:-443}/udp"
-      - "${P2P_LISTEN_PORT:-9002}:${P2P_LISTEN_PORT:-9002}/tcp"
+      # libp2p is off by default. With P2P_ENABLED=true, add
+      # "${P2P_LISTEN_PORT:-9002}:${P2P_LISTEN_PORT:-9002}/tcp" in an override file.
     volumes:
       - erebrus-state:/var/lib/erebrus
       - erebrus-wireguard:/etc/wireguard

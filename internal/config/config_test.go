@@ -1,20 +1,29 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
 
+// ND-19 / I4: with EREBRUS_ACCESS unset the registration token decides, so
+// the node sends an empty access_mode.
 func TestParseModeDefaults(t *testing.T) {
 	m, err := ParseModeSettings("", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.RuntimeMode != ModePublic || m.NetworkProfile != NetworkBridge {
+	if m.RuntimeMode != ModeFromToken || m.NetworkProfile != NetworkBridge || m.AccessSet() {
 		t.Fatalf("got access=%s profile=%s", m.RuntimeMode, m.NetworkProfile)
 	}
-	if m.GatewayAccessMode() != "public" {
-		t.Fatalf("gateway access = %q, want public", m.GatewayAccessMode())
+	if m.GatewayAccessMode() != "" || m.IsPublic() || m.IsPrivate() {
+		t.Fatalf("gateway access = %q, want empty", m.GatewayAccessMode())
+	}
+	for raw, want := range map[string]string{"public": "public", "private": "private"} {
+		m, _ := ParseModeSettings(raw, "")
+		if m.GatewayAccessMode() != want || !m.AccessSet() {
+			t.Fatalf("%s: gateway access = %q", raw, m.GatewayAccessMode())
+		}
 	}
 }
 
@@ -63,7 +72,7 @@ func TestLegacyHostNetworkProfileFromAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.RuntimeMode != ModePublic || m.NetworkProfile != NetworkHostNetwork {
+	if m.RuntimeMode != ModeFromToken || m.NetworkProfile != NetworkHostNetwork {
 		t.Fatalf("got access=%s profile=%s", m.RuntimeMode, m.NetworkProfile)
 	}
 }
@@ -249,5 +258,119 @@ func TestPublicAPIBaseURL(t *testing.T) {
 	cfg.APIPublicURL = "https://control.example.org/"
 	if got := cfg.PublicAPIBaseURL(); got != "https://control.example.org" {
 		t.Fatalf("explicit provisioning URL = %q", got)
+	}
+}
+
+const testMnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+
+// ND-19: GATEWAY_URL defaults to the production gateway; off or set-empty
+// runs without a control plane.
+func TestGatewayURLDefaultAndOff(t *testing.T) {
+	t.Setenv("MNEMONIC", testMnemonic)
+	t.Setenv("WG_ENDPOINT_HOST", "")
+	for raw, want := range map[string]string{"off": "", "": "", "none": "", "https://gateway.dev.example": "https://gateway.dev.example"} {
+		t.Setenv("GATEWAY_URL", raw)
+		if got := Load().GatewayURL; got != want {
+			t.Errorf("GATEWAY_URL=%q: got %q, want %q", raw, got, want)
+		}
+	}
+	t.Setenv("GATEWAY_URL", "x") // restores the original value after the test
+	if err := os.Unsetenv("GATEWAY_URL"); err != nil {
+		t.Fatal(err)
+	}
+	c := Load()
+	if c.GatewayURL != DefaultGatewayURL || !c.GatewayEnabled() {
+		t.Fatalf("unset GATEWAY_URL = %q", c.GatewayURL)
+	}
+	// With a gateway, the public address is asked from it.
+	if err := c.Validate(); err != nil {
+		t.Fatalf("two settings must validate: %v", err)
+	}
+	// Without one, WG_ENDPOINT_HOST stays required.
+	t.Setenv("GATEWAY_URL", "off")
+	if err := Load().Validate(); err == nil || !strings.Contains(err.Error(), "WG_ENDPOINT_HOST") {
+		t.Fatalf("gateway off without WG_ENDPOINT_HOST: %v", err)
+	}
+}
+
+func TestRegistrationKeyAlias(t *testing.T) {
+	t.Setenv("EREBRUS_NODE_REGISTRATION_TOKEN", "")
+	t.Setenv("EREBRUS_ORG_ENROLLMENT_SECRET", "")
+	t.Setenv("ORG_ENROLLMENT_SECRET", "")
+	t.Setenv("NODE_REGISTRATION_KEY", "alias-token")
+	if got := Load().EffectiveRegistrationToken(); got != "alias-token" {
+		t.Fatalf("NODE_REGISTRATION_KEY not read: %q", got)
+	}
+	t.Setenv("EREBRUS_NODE_REGISTRATION_TOKEN", "main-token")
+	if got := Load().EffectiveRegistrationToken(); got != "main-token" {
+		t.Fatalf("EREBRUS_NODE_REGISTRATION_TOKEN should win: %q", got)
+	}
+}
+
+// ND-07: a plain-HTTP gateway is refused outside debug mode, except on
+// loopback.
+func TestGatewayURLMustBeHTTPS(t *testing.T) {
+	t.Setenv("MNEMONIC", testMnemonic)
+	t.Setenv("WG_ENDPOINT_HOST", "203.0.113.1")
+	for url, ok := range map[string]bool{
+		"https://gateway.erebrus.io": true,
+		"http://gateway.erebrus.io":  false,
+		"http://127.0.0.1:8080":      true,
+		"http://localhost:8080":      true,
+		"ftp://gateway.erebrus.io":   false,
+		"gateway.erebrus.io":         false,
+	} {
+		t.Setenv("GATEWAY_URL", url)
+		t.Setenv("RUNTYPE", "release")
+		err := Load().Validate()
+		if (err == nil) != ok {
+			t.Errorf("%s in release: %v", url, err)
+		}
+	}
+	t.Setenv("GATEWAY_URL", "http://gateway.dev.example")
+	t.Setenv("RUNTYPE", "debug")
+	if err := Load().Validate(); err != nil {
+		t.Fatalf("http allowed in debug: %v", err)
+	}
+}
+
+// ND-11: yes/no/on/off work, and anything unrecognised fails validation
+// instead of falling back to the default.
+func TestBooleanSettings(t *testing.T) {
+	t.Setenv("MNEMONIC", testMnemonic)
+	t.Setenv("WG_ENDPOINT_HOST", "203.0.113.1")
+	t.Setenv("GATEWAY_URL", "off")
+	for raw, want := range map[string]bool{"no": false, "off": false, "NO": false, "0": false, "false": false, "disabled": false,
+		"yes": true, "on": true, "1": true, "true": true, "Enabled": true} {
+		t.Setenv("ENABLE_STEALTH", raw)
+		c := Load()
+		if err := c.Validate(); err != nil {
+			t.Fatalf("ENABLE_STEALTH=%q: %v", raw, err)
+		}
+		if c.EnableStealth != want {
+			t.Errorf("ENABLE_STEALTH=%q gave %v", raw, c.EnableStealth)
+		}
+	}
+	t.Setenv("ENABLE_STEALTH", "nope")
+	if err := Load().Validate(); err == nil || !strings.Contains(err.Error(), "ENABLE_STEALTH") {
+		t.Fatalf("unrecognised value accepted: %v", err)
+	}
+}
+
+func TestGatewayCredentialsAreLiveAndPinWins(t *testing.T) {
+	c := &Config{}
+	c.SetGatewayCredentials("node", "tok", "key", "stored-key")
+	id, key, keys := c.NodeAuth()
+	if id != "node" || key != "key" || len(keys) != 1 || keys[0] != "stored-key" {
+		t.Fatalf("auth = %q %q %v", id, key, keys)
+	}
+	c.SetGatewayCredentials("", "tok2", "", "")
+	if c.CurrentNodeToken() != "tok2" || c.CurrentNodeID() != "node" {
+		t.Fatal("partial update lost values")
+	}
+	pinned := &Config{GatewayPublicKey: "0xAA, bb", GatewayPublicKeyPinned: true, GatewayNextPublicKey: "cc"}
+	pinned.SetGatewayCredentials("node", "tok", "key", "stored-key")
+	if keys := pinned.GatewayVerifyKeys(); strings.Join(keys, ",") != "aa,bb,cc" {
+		t.Fatalf("pinned keys = %v", keys)
 	}
 }

@@ -5,11 +5,25 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/NetSepio/erebrus/internal/netcidr"
+)
+
+// DefaultGatewayURL is the control plane a node joins when GATEWAY_URL is not
+// set. GATEWAY_URL=off, or GATEWAY_URL set to an empty value, runs the node
+// with no control plane.
+const DefaultGatewayURL = "https://gateway.erebrus.io"
+
+// DefaultWGIPv4Subnet and DefaultWGIPv6Subnet are the tunnel subnets used when
+// WG_IPv4_SUBNET and WG_IPv6_SUBNET are not set.
+const (
+	DefaultWGIPv4Subnet = "100.64.0.1/24"
+	DefaultWGIPv6Subnet = "fd00:64:64::1/64"
 )
 
 // Config holds the full node configuration.
@@ -111,45 +125,120 @@ type Config struct {
 
 	// SentinelLicensed is set at runtime after license check (not from env).
 	SentinelLicensed bool
+
+	// P2PEnabled starts the libp2p host and DHT advertisement. Off unless
+	// P2P_ENABLED is set; the PeerID is derived from the mnemonic either way.
+	P2PEnabled bool
+
+	// The fields below record which settings were left to the node to work
+	// out. Load sets them; the node fills the values in at startup.
+	NodeNameAuto     bool // NODE_NAME not set
+	RegionAuto       bool // REGION not set, or "unknown"
+	WGIPv4SubnetAuto bool // WG_IPv4_SUBNET not set
+	WGIPv6SubnetAuto bool // WG_IPv6_SUBNET not set
+	WGNATIfaceSet    bool // WG_NAT_IFACE set
+	// Hysteria2ObfsAuto is true when HYSTERIA2_OBFS_PASSWORD is not set: the
+	// node generates a password once and stores it. off/none turns it off.
+	Hysteria2ObfsAuto bool
+	// GatewayPublicKeyPinned is true when GATEWAY_PUBLIC_KEY is set. The pin
+	// then wins over the key stored at registration.
+	GatewayPublicKeyPinned bool
+	// GatewayNextPublicKey is an extra gateway key accepted alongside the
+	// current one during a gateway key rotation (GATEWAY_NEXT_PUBLIC_KEY).
+	GatewayNextPublicKey string
+
+	// Derived lists each setting the node worked out, or took from the
+	// environment, and where it came from. Filled during startup, before the
+	// API serves requests, and read-only afterwards.
+	Derived []Derivation
+
+	envErrors      []string
+	wgHooksDerived bool
+
+	// credMu guards NodeID, NodeToken, NodeKey, NodeAPIToken and
+	// GatewayPublicKey once the node runs: gateway registration fills them in
+	// while the API is already serving. Use the accessor methods.
+	credMu sync.RWMutex
+}
+
+// Derivation is one setting and where its value came from.
+type Derivation struct {
+	Key    string `json:"key"`
+	Value  string `json:"value"`
+	Source string `json:"source"`
+}
+
+// NoteDerived records a setting's value and source for the startup log and
+// /api/v2/status. A later note for the same key replaces the earlier one.
+// Call it only during startup.
+func (c *Config) NoteDerived(key, value, source string) {
+	for i := range c.Derived {
+		if c.Derived[i].Key == key {
+			c.Derived[i] = Derivation{Key: key, Value: value, Source: source}
+			return
+		}
+	}
+	c.Derived = append(c.Derived, Derivation{Key: key, Value: value, Source: source})
 }
 
 // Load reads configuration from the environment, applying sane defaults.
 func Load() *Config {
+	var envErrors []string
+	boolEnv := func(key string, def bool) bool {
+		v, ok, err := parseBoolEnv(key)
+		if err != nil {
+			envErrors = append(envErrors, err.Error())
+			return def
+		}
+		if !ok {
+			return def
+		}
+		return v
+	}
 	bindAddr := env("API_BIND_ADDR", "")
 	if bindAddr == "" {
 		bindAddr = env("SERVER", "0.0.0.0")
 	}
+	gatewayPub := strings.TrimSpace(os.Getenv("GATEWAY_PUBLIC_KEY"))
 	c := &Config{
 		RunType:                env("RUNTYPE", "release"),
 		BindAddr:               bindAddr,
 		HTTPPort:               env("HTTP_PORT", "9080"),
 		UnsafePublicAPI:        boolEnv("UNSAFE_PUBLIC_API", false),
 		NodeName:               env("NODE_NAME", hostnameOr("erebrus-node")),
+		NodeNameAuto:           strings.TrimSpace(os.Getenv("NODE_NAME")) == "",
 		Region:                 env("REGION", "unknown"),
+		RegionAuto:             isUnsetRegion(os.Getenv("REGION")),
 		Zone:                   env("ZONE", ""),
 		Version:                Version,
 		Mnemonic:               os.Getenv("MNEMONIC"),
-		GatewayURL:             env("GATEWAY_URL", ""),
+		GatewayURL:             loadGatewayURL(),
 		GatewayPeerMultiaddr:   env("GATEWAY_PEER_MULTIADDR", ""),
 		P2PListenPort:          env("P2P_LISTEN_PORT", "9002"),
+		P2PEnabled:             boolEnv("P2P_ENABLED", false),
 		NodeID:                 os.Getenv("NODE_ID"),
 		NodeToken:              os.Getenv("NODE_TOKEN"),
 		WalletChain:            env("WALLET_CHAIN", "SOLANA"),
-		NodeRegistrationToken:  firstEnv("EREBRUS_NODE_REGISTRATION_TOKEN", "EREBRUS_ORG_ENROLLMENT_SECRET", "ORG_ENROLLMENT_SECRET", ""),
+		NodeRegistrationToken:  firstEnv("EREBRUS_NODE_REGISTRATION_TOKEN", "NODE_REGISTRATION_KEY", "EREBRUS_ORG_ENROLLMENT_SECRET", "ORG_ENROLLMENT_SECRET", ""),
 		APIPublicURL:           os.Getenv("API_PUBLIC_URL"),
 		GatewayAutoRegister:    boolEnv("GATEWAY_AUTO_REGISTER", true),
-		GatewayPublicKey:       os.Getenv("GATEWAY_PUBLIC_KEY"),
+		GatewayPublicKey:       gatewayPub,
+		GatewayPublicKeyPinned: gatewayPub != "",
+		GatewayNextPublicKey:   strings.TrimSpace(os.Getenv("GATEWAY_NEXT_PUBLIC_KEY")),
 		NodeKey:                firstEnv("NODE_KEY", "NODE_API_TOKEN", ""),
 		NodeAPIToken:           firstEnv("NODE_KEY", "NODE_API_TOKEN", ""),
 		WGConfDir:              env("WG_CONF_DIR", "/etc/wireguard"),
 		WGInterface:            normalizeInterface(env("WG_INTERFACE_NAME", "wg0")),
-		WGEndpointHost:         os.Getenv("WG_ENDPOINT_HOST"),
+		WGEndpointHost:         strings.TrimSpace(os.Getenv("WG_ENDPOINT_HOST")),
 		WGEndpointPort:         firstEnv("WG_PORT", "WG_ENDPOINT_PORT", "51820"),
 		StealthTCPPort:         firstEnv("STEALTH_TCP_PORT", "VLESS_PORT", "443"),
 		StealthUDPPort:         firstEnv("STEALTH_UDP_PORT", "HYSTERIA2_PORT", "443"),
-		WGIPv4Subnet:           env("WG_IPv4_SUBNET", "100.64.0.1/24"),
+		WGIPv4Subnet:           env("WG_IPv4_SUBNET", DefaultWGIPv4Subnet),
+		WGIPv4SubnetAuto:       strings.TrimSpace(os.Getenv("WG_IPv4_SUBNET")) == "",
 		WGIPv6Subnet:           loadIPv6Subnet(),
-		WGNATIface:             env("WG_NAT_IFACE", "eth0"),
+		WGIPv6SubnetAuto:       strings.TrimSpace(os.Getenv("WG_IPv6_SUBNET")) == "",
+		WGNATIface:             strings.TrimSpace(os.Getenv("WG_NAT_IFACE")),
+		WGNATIfaceSet:          strings.TrimSpace(os.Getenv("WG_NAT_IFACE")) != "",
 		WGDNS:                  env("WG_DNS", "1.1.1.1"),
 		WGPostUp:               os.Getenv("WG_POST_UP"),
 		WGPostDown:             os.Getenv("WG_POST_DOWN"),
@@ -160,7 +249,8 @@ func Load() *Config {
 		Hysteria2Port:          "", // synced from StealthUDPPort below
 		RealityServerNames:     splitCSV(env("REALITY_SERVER_NAMES", "www.microsoft.com")),
 		RealityHandshakeServer: env("REALITY_HANDSHAKE_SERVER", ""),
-		Hysteria2ObfsPassword:  os.Getenv("HYSTERIA2_OBFS_PASSWORD"),
+		Hysteria2ObfsPassword:  loadObfsPassword(),
+		Hysteria2ObfsAuto:      strings.TrimSpace(os.Getenv("HYSTERIA2_OBFS_PASSWORD")) == "",
 		EnableTUIC:             boolEnv("ENABLE_TUIC", false),
 		StateDir:               env("STATE_DIR", "/var/lib/erebrus"),
 		DropEnabled:            boolEnv("DROP_ENABLED", false),
@@ -183,6 +273,7 @@ func Load() *Config {
 		SentinelAPIURL:         os.Getenv("SENTINEL_API_URL"),
 		SentinelImage:          env("SENTINEL_IMAGE", "ghcr.io/netsepio/erebrus-sentinel:latest"),
 	}
+	c.envErrors = envErrors
 	c.ApplyProfileDefaults()
 	if mode, err := ParseModeSettingsFromEnv(); err == nil {
 		c.Mode = mode
@@ -190,7 +281,7 @@ func Load() *Config {
 	c.VLESSPort = c.StealthTCPPort
 	c.Hysteria2Port = c.StealthUDPPort
 	c.DropStorageMaxBytes, _ = parseByteSize(c.DropStorageMax)
-	c.deriveWGHooks()
+	c.DeriveWGHooks()
 	// The management peer API shares the HTTP listener. When it is bound to a
 	// non-loopback address it is reachable off-host (token-gated, fail-closed),
 	// so always surface that as a conscious decision — not just under the
@@ -202,6 +293,36 @@ func Load() *Config {
 			c.BindAddr, c.HTTPPort))
 	}
 	return c
+}
+
+// loadGatewayURL returns the control-plane URL: the default when GATEWAY_URL
+// is not set, and "" (no control plane) when it is set empty or to "off".
+func loadGatewayURL() string {
+	raw, ok := os.LookupEnv("GATEWAY_URL")
+	if !ok {
+		return DefaultGatewayURL
+	}
+	raw = strings.TrimSpace(raw)
+	switch strings.ToLower(raw) {
+	case "", "off", "none", "disabled", "false", "no":
+		return ""
+	}
+	return raw
+}
+
+// loadObfsPassword returns HYSTERIA2_OBFS_PASSWORD, or "" for off/none.
+func loadObfsPassword() string {
+	raw := strings.TrimSpace(os.Getenv("HYSTERIA2_OBFS_PASSWORD"))
+	switch strings.ToLower(raw) {
+	case "off", "none", "disabled", "false", "no":
+		return ""
+	}
+	return raw
+}
+
+func isUnsetRegion(v string) bool {
+	v = strings.TrimSpace(v)
+	return v == "" || strings.EqualFold(v, "unknown")
 }
 
 // isLoopbackAddr reports whether the bind address is loopback-only.
@@ -220,15 +341,26 @@ func (c *Config) Validate() error {
 		return err
 	}
 	c.Mode = mode
+	if len(c.envErrors) > 0 {
+		return fmt.Errorf("invalid config: %s", strings.Join(c.envErrors, "; "))
+	}
 	var missing []string
 	if c.Mnemonic == "" {
 		missing = append(missing, "MNEMONIC")
 	}
-	if c.WGEndpointHost == "" {
-		missing = append(missing, "WG_ENDPOINT_HOST")
+	// With a gateway the node asks it for its public address.
+	if c.WGEndpointHost == "" && !c.GatewayEnabled() {
+		missing = append(missing, "WG_ENDPOINT_HOST (required when GATEWAY_URL=off)")
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required config: %s", strings.Join(missing, ", "))
+	}
+	if err := c.validateGatewayURL(); err != nil {
+		return err
+	}
+	if c.GatewayEnabled() && c.EffectiveRegistrationToken() == "" && c.NodeID == "" {
+		c.Mode.Warnings = append(c.Mode.Warnings,
+			"WARNING: EREBRUS_NODE_REGISTRATION_TOKEN is not set; a node that has not registered yet cannot join the gateway.")
 	}
 	for name, value := range map[string]string{
 		"HTTP_PORT":        c.HTTPPort,
@@ -268,8 +400,37 @@ func (c *Config) Validate() error {
 		if c.DropWebUIEnabled && c.Mode.IsPublic() {
 			return fmt.Errorf("DROP_WEBUI_ENABLED is allowed only for private nodes")
 		}
+		if c.DropWebUIEnabled && !c.Mode.AccessSet() {
+			c.Mode.Warnings = append(c.Mode.Warnings,
+				"WARNING: DROP_WEBUI_ENABLED needs EREBRUS_ACCESS=private; the Kubo WebUI stays off while the registration token decides access.")
+		}
 	}
 	return c.ValidateProfile()
+}
+
+// validateGatewayURL refuses a control plane reached over plain HTTP outside
+// debug mode: the registration token, NODE_KEY and the first-use gateway key
+// would cross the network in the clear. Loopback stays allowed for local runs.
+func (c *Config) validateGatewayURL() error {
+	if !c.GatewayEnabled() {
+		return nil
+	}
+	u, err := url.Parse(strings.TrimSpace(c.GatewayURL))
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return fmt.Errorf("GATEWAY_URL %q is not an http(s) URL (set GATEWAY_URL=off to run without a gateway)", c.GatewayURL)
+	}
+	if u.Scheme == "https" || c.RunType == "debug" || isLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	return fmt.Errorf("GATEWAY_URL must use https outside debug mode (got %q)", c.GatewayURL)
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func loadIPv6Subnet() string {
@@ -278,13 +439,15 @@ func loadIPv6Subnet() string {
 	case "off", "none", "disabled":
 		return ""
 	case "":
-		return "fd00:64:64::1/64"
+		return DefaultWGIPv6Subnet
 	default:
 		return raw
 	}
 }
 
-func (c *Config) deriveWGHooks() {
+// DeriveWGHooks fills WG_POST_UP and WG_POST_DOWN from the tunnel subnets and
+// the uplink when no custom PostUp is set.
+func (c *Config) DeriveWGHooks() {
 	if strings.TrimSpace(c.WGPostUp) != "" {
 		return
 	}
@@ -299,7 +462,12 @@ func (c *Config) deriveWGHooks() {
 		}
 	}
 	c.WGPostUp, c.WGPostDown = netcidr.DeriveHooks(v4, v6, c.WGNATIface)
+	c.wgHooksDerived = true
 }
+
+// WGHooksDerived reports whether PostUp/PostDown are the node's own rules, as
+// opposed to a custom WG_POST_UP the operator supplied.
+func (c *Config) WGHooksDerived() bool { return c.wgHooksDerived }
 
 func validInterfaceName(value string) bool {
 	if value == "" || len(value) > 15 {
@@ -353,10 +521,91 @@ func (c *Config) EffectiveRegistrationToken() string {
 
 // EffectiveNodeKey returns the per-node API bearer (NODE_KEY legacy: NODE_API_TOKEN).
 func (c *Config) EffectiveNodeKey() string {
+	c.credMu.RLock()
+	defer c.credMu.RUnlock()
+	return c.nodeKeyLocked()
+}
+
+func (c *Config) nodeKeyLocked() string {
 	if k := strings.TrimSpace(c.NodeKey); k != "" {
 		return k
 	}
 	return strings.TrimSpace(c.NodeAPIToken)
+}
+
+// CurrentNodeID returns the gateway node id (the peer id) once known.
+func (c *Config) CurrentNodeID() string {
+	c.credMu.RLock()
+	defer c.credMu.RUnlock()
+	return c.NodeID
+}
+
+// CurrentNodeToken returns the gateway control-plane token once known.
+func (c *Config) CurrentNodeToken() string {
+	c.credMu.RLock()
+	defer c.credMu.RUnlock()
+	return c.NodeToken
+}
+
+// NodeAuth returns what the peer API checks a gateway call against: this
+// node's id, its NODE_KEY, and every gateway key it currently accepts.
+func (c *Config) NodeAuth() (nodeID, nodeKey string, gatewayKeys []string) {
+	c.credMu.RLock()
+	defer c.credMu.RUnlock()
+	return c.NodeID, c.nodeKeyLocked(), c.gatewayKeysLocked()
+}
+
+// GatewayVerifyKeys lists the gateway public keys (hex) this node accepts:
+// the GATEWAY_PUBLIC_KEY pin (a comma-separated list is allowed) or, without
+// a pin, the key stored at registration, plus GATEWAY_NEXT_PUBLIC_KEY.
+func (c *Config) GatewayVerifyKeys() []string {
+	c.credMu.RLock()
+	defer c.credMu.RUnlock()
+	return c.gatewayKeysLocked()
+}
+
+func (c *Config) gatewayKeysLocked() []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range []string{c.GatewayPublicKey, c.GatewayNextPublicKey} {
+		for _, k := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' || r == ';' }) {
+			k = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(k), "0x"))
+			if k != "" && !seen[k] {
+				seen[k] = true
+				out = append(out, k)
+			}
+		}
+	}
+	return out
+}
+
+// SetGatewayCredentials records what registration or the store produced.
+// Empty values leave the current ones in place. A stored or issued gateway
+// key never replaces a GATEWAY_PUBLIC_KEY pin.
+func (c *Config) SetGatewayCredentials(nodeID, nodeToken, nodeKey, gatewayPublicKey string) {
+	c.credMu.Lock()
+	defer c.credMu.Unlock()
+	if nodeID != "" {
+		c.NodeID = nodeID
+	}
+	if nodeToken != "" {
+		c.NodeToken = nodeToken
+	}
+	if nodeKey != "" {
+		c.NodeKey = nodeKey
+		c.NodeAPIToken = nodeKey
+	}
+	if gatewayPublicKey != "" && !c.GatewayPublicKeyPinned {
+		c.GatewayPublicKey = gatewayPublicKey
+	}
+}
+
+// CurrentGatewayPublicKey returns the key to persist with the credentials:
+// the stored or issued key, never a pin.
+func (c *Config) CurrentGatewayPublicKey() string {
+	c.credMu.RLock()
+	defer c.credMu.RUnlock()
+	return c.GatewayPublicKey
 }
 
 // WGEndpointPortInt parses the endpoint port.
@@ -381,7 +630,7 @@ func (c *Config) DropAcceptsPublicUploads() bool {
 
 // DropWebUIAvailable reports whether the private Kubo administration proxy is enabled.
 func (c *Config) DropWebUIAvailable() bool {
-	return c.DropEnabled && c.DropWebUIEnabled && !c.Mode.IsPublic()
+	return c.DropEnabled && c.DropWebUIEnabled && c.Mode.IsPrivate()
 }
 
 // RealitySNI returns the primary SNI the REALITY handshake borrows.
@@ -422,16 +671,30 @@ func env(key, def string) string {
 	return def
 }
 
-func boolEnv(key string, def bool) bool {
-	v := os.Getenv(key)
-	if v == "" {
-		return def
+// parseBoolEnv reads a yes/no setting. ok is false when the variable is
+// unset or empty; an unrecognised value is an error rather than a silent
+// fallback to the default.
+func parseBoolEnv(key string) (value, ok bool, err error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return false, false, nil
 	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		return def
+	if b, known := ParseBool(raw); known {
+		return b, true, nil
 	}
-	return b
+	return false, false, fmt.Errorf("%s=%q is not a yes/no value (use true/false, yes/no, on/off or 1/0)", key, raw)
+}
+
+// ParseBool accepts true/false, yes/no, on/off, enabled/disabled and 1/0 in
+// any case. known is false for anything else.
+func ParseBool(raw string) (value, known bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "t", "true", "y", "yes", "on", "enable", "enabled":
+		return true, true
+	case "0", "f", "false", "n", "no", "off", "disable", "disabled":
+		return false, true
+	}
+	return false, false
 }
 
 func parseByteSize(value string) (int64, error) {

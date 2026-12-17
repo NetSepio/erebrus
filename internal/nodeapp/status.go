@@ -77,8 +77,15 @@ func runStatusCLI(args []string) error {
 				Endpoint  string `json:"endpoint"`
 			} `json:"wireguard"`
 		} `json:"endpoints"`
-		Readiness    readiness.Report `json:"readiness"`
-		Capabilities map[string]any   `json:"capabilities"`
+		Readiness    readiness.Report    `json:"readiness"`
+		Capabilities map[string]any      `json:"capabilities"`
+		Derived      []config.Derivation `json:"derived"`
+		Probe        *struct {
+			OK        bool   `json:"ok"`
+			Error     string `json:"error"`
+			Hint      string `json:"hint"`
+			CheckedAt string `json:"checked_at"`
+		} `json:"probe"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return err
@@ -127,6 +134,22 @@ func runStatusCLI(args []string) error {
 	}
 	for _, w := range out.Readiness.Warnings {
 		fmt.Printf("  ! %s\n", w)
+	}
+	if out.Probe != nil {
+		if out.Probe.OK {
+			fmt.Printf("Gateway probe: ok (%s)\n", out.Probe.CheckedAt)
+		} else {
+			fmt.Printf("Gateway probe: FAIL %s (%s)\n", out.Probe.Error, out.Probe.CheckedAt)
+			if out.Probe.Hint != "" {
+				fmt.Printf("  %s\n", out.Probe.Hint)
+			}
+		}
+	}
+	if len(out.Derived) > 0 {
+		fmt.Println("Settings:")
+		for _, d := range out.Derived {
+			fmt.Printf("  %s=%s (%s)\n", d.Key, d.Value, d.Source)
+		}
 	}
 	if !out.Readiness.OK {
 		os.Exit(1)

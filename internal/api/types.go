@@ -1,5 +1,7 @@
 package api
 
+import "github.com/NetSepio/erebrus/internal/config"
+
 const BundleVersion = 2
 
 // TransportEntry describes one carrier in a v2 credential bundle.
@@ -112,4 +114,10 @@ type StatusResponse struct {
 	Capabilities map[string]any  `json:"capabilities"`
 	Protocols    []string        `json:"protocols"`
 	Readiness    any             `json:"readiness"`
+	// Derived lists the settings the node worked out itself and where each
+	// came from (ND-19). Secrets are never listed.
+	Derived []config.Derivation `json:"derived,omitempty"`
+	// Probe is the gateway's last traffic-probe result (I5), absent until
+	// the first one arrives.
+	Probe any `json:"probe,omitempty"`
 }

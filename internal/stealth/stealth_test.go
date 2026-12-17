@@ -51,6 +51,17 @@ func testConfig(vlessPort, hy2Port int) *config.Config {
 	}
 }
 
+// Hysteria2 listens on UDP. A free TCP port can already be in use by UDP.
+func freeUDPPort(t *testing.T) int {
+	t.Helper()
+	conn, err := net.ListenPacket("udp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	return conn.LocalAddr().(*net.UDPAddr).Port
+}
+
 func freePort(t *testing.T) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -129,7 +140,7 @@ func TestParamsDisabled(t *testing.T) {
 
 func TestStartListensAndClose(t *testing.T) {
 	ctx := context.Background()
-	vp, hp := freePort(t), freePort(t)
+	vp, hp := freePort(t), freeUDPPort(t)
 	m := New(testConfig(vp, hp), newMemStore())
 	if err := m.Init(ctx); err != nil {
 		t.Fatalf("init: %v", err)
@@ -267,7 +278,7 @@ func TestBootstrapIPGatewayMatchesOneAddress(t *testing.T) {
 
 func TestBootstrapCredentialLifecycle(t *testing.T) {
 	ctx := t.Context()
-	cfg := testConfig(freePort(t), freePort(t))
+	cfg := testConfig(freePort(t), freeUDPPort(t))
 	cfg.GatewayURL = "https://gateway.example"
 	st := newMemStore()
 	legacy, err := loadOrCreateSecrets(ctx, st)

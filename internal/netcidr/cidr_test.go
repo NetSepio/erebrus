@@ -66,3 +66,106 @@ func TestSkipIPv4Host(t *testing.T) {
 		t.Fatal("usable host skipped")
 	}
 }
+
+// ND-18: the FORWARD rules go above any host REJECT, every insert is skipped
+// when the rule is already present, and PostDown removes the same rules.
+func TestDeriveHooksInsertsAndDeletesSymmetrically(t *testing.T) {
+	v4, _ := ParseIPv4Subnet("100.64.0.1/24")
+	up, down := DeriveHooks(v4, nil, "ens3")
+	if strings.Contains(up, " -A ") {
+		t.Fatalf("PostUp must not append rules: %s", up)
+	}
+	for _, want := range []string{
+		"iptables -C FORWARD -i %i -s 100.64.0.0/24 -j ACCEPT 2>/dev/null || iptables -I FORWARD -i %i -s 100.64.0.0/24 -j ACCEPT",
+		"iptables -I FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+		"iptables -t nat -I POSTROUTING -s 100.64.0.0/24 -o ens3 -j MASQUERADE",
+	} {
+		if !strings.Contains(up, want) {
+			t.Fatalf("PostUp lacks %q:\n%s", want, up)
+		}
+	}
+	upRules := strings.Split(up, "; ")
+	downRules := strings.Split(down, "; ")
+	if len(upRules) != len(downRules) {
+		t.Fatalf("PostUp has %d rules, PostDown %d", len(upRules), len(downRules))
+	}
+	for i, u := range upRules {
+		inserted := u[strings.Index(u, "|| ")+3:]
+		deleted := strings.TrimSuffix(downRules[len(downRules)-1-i], " 2>/dev/null || true")
+		if strings.Replace(inserted, " -I ", " -D ", 1) != deleted {
+			t.Fatalf("rule %d not deleted symmetrically:\n up   %s\n down %s", i, inserted, deleted)
+		}
+	}
+}
+
+func TestNATRulesWithInterfaceForCheck(t *testing.T) {
+	v4, _ := ParseIPv4Subnet("100.64.0.1/24")
+	rules := NATRules(v4, nil, "%i", "eth1")
+	got := rules[0].WithInterface("wg0").Args("-C")
+	if strings.Join(got, " ") != "-C FORWARD -i wg0 -s 100.64.0.0/24 -j ACCEPT" {
+		t.Fatalf("check args = %v", got)
+	}
+	if rules[0].Spec[1] != "%i" {
+		t.Fatal("WithInterface changed the original rule")
+	}
+	nat := rules[2].Args("-C")
+	if strings.Join(nat, " ") != "-t nat -C POSTROUTING -s 100.64.0.0/24 -o eth1 -j MASQUERADE" {
+		t.Fatalf("nat args = %v", nat)
+	}
+}
+
+// The hooks written by the old templates (see git show 2b9d8f3) are
+// recognised so the node can replace them with derived rules.
+func TestLegacyTemplateHooksRecognised(t *testing.T) {
+	legacyUp := []string{
+		"iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE",
+		"iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -s 10.0.0.0/16 -o eth0 -j MASQUERADE",
+		// The installer's $(default_iface) variant, expanded at install time.
+		"iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o ens3 -j MASQUERADE",
+		`"iptables -A FORWARD -i %i -j ACCEPT;  iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE"`,
+	}
+	for _, s := range legacyUp {
+		if !IsLegacyPostUp(s) {
+			t.Errorf("not recognised as legacy PostUp: %s", s)
+		}
+	}
+	if !IsLegacyPostDown("iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -s 10.0.0.0/16 -o eth0 -j MASQUERADE") {
+		t.Error("legacy PostDown not recognised")
+	}
+	for _, s := range []string{
+		"iptables -t nat -A POSTROUTING -o eth1 -j MASQUERADE",
+		"iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE; ip route add 10.9.0.0/16 dev eth1",
+		"",
+	} {
+		if IsLegacyPostUp(s) {
+			t.Errorf("custom hook taken for legacy: %q", s)
+		}
+	}
+}
+
+func TestMasqueradesSubnet(t *testing.T) {
+	v4, _ := ParseIPv4Subnet("100.64.0.1/24")
+	for s, want := range map[string]bool{
+		"iptables -t nat -A POSTROUTING -o eth1 -j MASQUERADE":                     true,
+		"iptables -t nat -A POSTROUTING -s 100.64.0.0/24 -o eth1 -j MASQUERADE":    true,
+		"iptables -t nat -A POSTROUTING -s 10.0.0.0/16 -o eth1 -j MASQUERADE":      false,
+		"iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT": false,
+	} {
+		if got := MasqueradesSubnet(s, v4); got != want {
+			t.Errorf("MasqueradesSubnet(%q) = %v, want %v", s, got, want)
+		}
+	}
+}
+
+func TestOverlaps(t *testing.T) {
+	_, oracle, _ := net.ParseCIDR("10.0.0.0/16")
+	_, oldTunnel, _ := net.ParseCIDR("10.0.0.0/16")
+	_, tunnel, _ := net.ParseCIDR("100.64.0.0/24")
+	_, sub, _ := net.ParseCIDR("10.0.5.0/24")
+	if !Overlaps(oracle, oldTunnel) || !Overlaps(oracle, sub) || !Overlaps(sub, oracle) {
+		t.Fatal("expected overlap")
+	}
+	if Overlaps(oracle, tunnel) {
+		t.Fatal("unexpected overlap")
+	}
+}

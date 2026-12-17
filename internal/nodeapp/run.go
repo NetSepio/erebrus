@@ -18,6 +18,7 @@ import (
 	"github.com/NetSepio/erebrus/internal/drop"
 	"github.com/NetSepio/erebrus/internal/firewall"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
+	"github.com/NetSepio/erebrus/internal/netenv"
 	"github.com/NetSepio/erebrus/internal/node"
 	"github.com/NetSepio/erebrus/internal/p2p"
 	"github.com/NetSepio/erebrus/internal/pq"
@@ -69,12 +70,27 @@ func Run(cfg *config.Config) error {
 	}
 	defer st.Close()
 
+	// Work out what the operator left unset (ND-19): the public address,
+	// region and name from the gateway, and the Hysteria2 password.
+	if err := deriveSettings(ctx, cfg, st, peerID); err != nil {
+		return fmt.Errorf("derive settings: %w", err)
+	}
+
 	// A missing pin makes the gateway treat this as a legacy node. Require
 	// the certificate before starting services or advertising capabilities.
 	apiCert, apiPin, err := apitls.LoadOrCreate(ctx, st, cfg.WGEndpointHost)
 	if err != nil {
 		return fmt.Errorf("initialize node API TLS: %w", err)
 	}
+
+	// The uplink, IPv6, tunnel subnet and NAT rules come from the host's
+	// routes (ND-18). A tunnel subnet that clashes with a host route stops
+	// startup here.
+	hostNet := netenv.Host()
+	if err := netenv.Apply(cfg, hostNet); err != nil {
+		return fmt.Errorf("network setup: %w", err)
+	}
+	logDerived(cfg)
 
 	metrics := telemetry.NewMetrics()
 	dropService := drop.NewService(cfg, metrics)
@@ -87,12 +103,23 @@ func Run(cfg *config.Config) error {
 	if err := st.SetPeersSynced(ctx, false); err != nil {
 		return fmt.Errorf("reset WireGuard peer confirmations: %w", err)
 	}
-	wgm := wg.New(cfg, st, wg.NewController())
-	wgErr := wgm.Init(ctx)
-	wgOK := wgErr == nil
-	if !wgOK {
-		slog.Warn("wireguard interface init incomplete", "err", wgErr)
+	// Keys stored with whitespace before 7f5d0e4 fail every sync (ND-05).
+	if trimmed, err := st.TrimPeerKeys(ctx); err != nil {
+		slog.Warn("trim stored peer keys failed", "err", err)
+	} else if len(trimmed) > 0 {
+		slog.Info("trimmed whitespace from stored peer keys", "peers", len(trimmed))
 	}
+	wgm := wg.New(cfg, st, wg.NewController())
+	egress := netenv.NewChecker(cfg, hostNet, wgm.Up)
+	wgm.SetOnUp(egress.Kick)
+	wgm.SetQuarantineHook(func(n int) { metrics.PeersQuarantined.Add(float64(n)) })
+	// A failed bring-up is retried in the background (ND-01); readiness,
+	// /healthz and services.vpn follow the live state.
+	if err := wgm.Init(ctx); err != nil {
+		slog.Warn("wireguard interface not up yet; retrying in the background", "err", err)
+	}
+	go wgm.Run(ctx)
+	go egress.Run(ctx)
 
 	stealthMgr := stealth.New(cfg, st)
 	stealthOK := false
@@ -108,11 +135,15 @@ func Run(cfg *config.Config) error {
 		defer stealthMgr.Close()
 	}
 
-	p2pNode, err := p2p.Start(ctx, cfg.Mnemonic, cfg.P2PListenPort, cfg.WGEndpointHost, cfg.GatewayPeerMultiaddr)
-	if err != nil {
-		slog.Warn("libp2p host failed to start", "err", err)
-	} else {
-		defer p2pNode.Close()
+	// libp2p and the DHT are opt-in (ND-14, D6); the PeerID above is
+	// derived from the mnemonic either way.
+	if cfg.P2PEnabled {
+		p2pNode, err := p2p.Start(ctx, cfg.Mnemonic, cfg.P2PListenPort, cfg.WGEndpointHost, cfg.GatewayPeerMultiaddr)
+		if err != nil {
+			slog.Warn("libp2p host failed to start", "err", err)
+		} else {
+			defer p2pNode.Close()
+		}
 	}
 
 	reg := registrar.New(cfg.ChainRegistration)
@@ -186,6 +217,7 @@ func Run(cfg *config.Config) error {
 	}
 
 	svc := node.New(cfg, st, wgm, stealthMgr, metrics)
+	svc.SetEgress(egress)
 	if pqKeys != nil {
 		svc.SetPQ(pqKeys, peerID)
 	}
@@ -199,128 +231,58 @@ func Run(cfg *config.Config) error {
 		return nil
 	})
 	svc.SetAPIStatusHook(apiServer.SetStatus)
+	apiServer.SetVPNState(svc.VPNState)
+	// A drained node stays drained across restarts (ND-13).
+	drainState := node.LoadStatus(ctx, st)
+	apiServer.SetStatus(drainState)
 
-	var gwClient *gatewayclient.Client
+	// Registration and the control channel run in the background and retry
+	// until the gateway answers (ND-02); the API serves meanwhile.
+	var gw *gatewayRuntime
 	if cfg.GatewayEnabled() {
-		creds, err := gatewayclient.LoadCredentials(ctx, st)
-		if err != nil {
-			slog.Warn("load gateway credentials failed", "err", err)
-			creds = &gatewayclient.Credentials{}
-		}
-		nodeID := creds.NodeID
-		nodeToken := creds.NodeToken
-		if nodeID == "" {
-			nodeID = cfg.NodeID
-		}
-		if nodeToken == "" {
-			nodeToken = cfg.NodeToken
-		}
-		if nodeID != "" && nodeID != peerID {
-			slog.Warn("stored gateway node_id is not peer_id; will re-register", "stored", nodeID, "peer_id", peerID)
-			nodeID, nodeToken = "", ""
-		}
-		if creds.NodeKey != "" {
-			cfg.NodeKey = creds.NodeKey
-			cfg.NodeAPIToken = creds.NodeKey
-		}
-		if creds.GatewayPublicKey != "" {
-			cfg.GatewayPublicKey = creds.GatewayPublicKey
-		}
-		if (nodeID == "" || nodeToken == "") && cfg.GatewayAutoRegister {
-			regOut, err := gatewayclient.Register(ctx, gatewayclient.RegistrationInput{
-				GatewayURL: cfg.GatewayURL, RegistrationToken: cfg.EffectiveRegistrationToken(),
-				WalletChain: cfg.WalletChain, Mnemonic: cfg.Mnemonic, PeerID: peerID, DID: did,
-				Name: cfg.NodeName, Region: cfg.Region, Zone: cfg.Zone,
-				APIBaseURL: cfg.PublicAPIBaseURL(), NodeKey: cfg.EffectiveNodeKey(),
-				AccessMode: cfg.Mode.GatewayAccessMode(), DeploymentProfile: cfg.ErebrusProfile,
-			})
-			if err != nil {
-				slog.Warn("gateway registration failed", "err", err)
-			} else {
-				nodeID, nodeToken = regOut.NodeID, regOut.NodeToken
-				cfg.NodeID = nodeID
-				cfg.NodeToken = nodeToken
-				cfg.NodeKey = regOut.NodeKey
-				cfg.NodeAPIToken = regOut.NodeKey
-				if regOut.GatewayPublicKey != "" {
-					cfg.GatewayPublicKey = regOut.GatewayPublicKey
-				}
-				if err := gatewayclient.SaveCredentials(ctx, st, &gatewayclient.Credentials{
-					NodeID: nodeID, NodeToken: nodeToken, NodeKey: regOut.NodeKey, GatewayPublicKey: cfg.GatewayPublicKey,
-				}); err != nil {
-					slog.Warn("persist gateway credentials failed", "err", err)
-				} else {
-					slog.Info("gateway registered", "node_id", nodeID)
-				}
-			}
-		}
-		cfg.NodeID = nodeID
-		if nodeID != "" && nodeToken != "" {
-			speedtestCache := speedtest.NewCache()
-			speedtestCache.Start(ctx)
-			bridge := node.NewGatewayBridge(svc, peerID, did, nodeID, speedtestCache, agent, fwClient, dropService)
-			bridge.SetPQ(pqAdvertiser)
-			gwClient = gatewayclient.New(cfg.GatewayURL, nodeID, nodeToken, bridge, bridge, bridge.Status)
-			refreshKey := cfg.EffectiveNodeKey()
-			gwClient.SetTokenRefresher(func(ctx context.Context) (string, error) {
-				if refreshKey == "" {
-					return "", fmt.Errorf("node_key not configured")
-				}
-				tok, err := gatewayclient.RefreshNodeToken(ctx, cfg.GatewayURL, nodeID, refreshKey)
-				if err != nil {
-					return "", err
-				}
-				cfg.NodeToken = tok
-				if err := gatewayclient.SaveCredentials(ctx, st, &gatewayclient.Credentials{
-					NodeID: nodeID, NodeToken: tok, NodeKey: refreshKey, GatewayPublicKey: cfg.GatewayPublicKey,
-				}); err != nil {
-					slog.Warn("persist refreshed gateway token failed", "err", err)
-				}
-				return tok, nil
-			})
+		speedtestCache := speedtest.NewCache()
+		speedtestCache.Start(ctx)
+		bridge := node.NewGatewayBridge(svc, peerID, did, peerID, speedtestCache, agent, fwClient, dropService)
+		bridge.SetPQ(pqAdvertiser)
+		bridge.RestoreStatus(drainState)
+		gw = &gatewayRuntime{cfg: cfg, st: st, peerID: peerID, did: did, bridge: bridge}
+		gw.setup = func(client *gatewayclient.Client) {
 			// Opt-in on-chain registry: the node signs a consent proof and the
 			// gateway submits and pays for the write. A node that is off, or
 			// whose identity is incomplete, simply never registers.
 			if attester, err := node.NewAttester(cfg, st, peerID, did); err != nil {
 				slog.Warn("chain registration disabled", "err", err)
 			} else if attester != nil {
-				gwClient.SetAttester(attester)
+				client.SetAttester(attester)
 				slog.Info("chain registration enabled", "operator", attester.Operator(), "chain", wallet.CanonicalChain(cfg.WalletChain))
 			}
-			go gwClient.Run(ctx)
-
+		}
+		if setupShield {
 			// Report the Shield login to the gateway for org paid seats.
-			if setupShield {
-				reportNodeID, reportToken := peerID, nodeToken
+			gw.onRegistered = func(ctx context.Context, nodeToken string) {
 				go func() {
 					user, pass, url := fwClient.AdminCredentials()
-					if err := gatewayclient.PostFirewallCredentials(ctx, cfg.GatewayURL, reportNodeID, reportToken, user, pass, url); err != nil {
+					if err := gatewayclient.PostFirewallCredentials(ctx, cfg.GatewayURL, peerID, nodeToken, user, pass, url); err != nil {
 						slog.Warn("report firewall credentials failed", "err", err)
 					}
 				}()
 			}
-		} else {
-			slog.Warn("gateway URL set but node credentials missing — WS control plane disabled")
 		}
+		go gw.Run(ctx)
+		apiServer.SetProbeResult(gw.Probe)
 	}
 
+	// Readiness reads in-memory state only: /api/v2/status is public (ND-10).
 	apiServer.SetReadinessProvider(func() readiness.Input {
-		gwReg, gwConn := false, false
-		if cfg.GatewayEnabled() {
-			if cred, err := gatewayclient.LoadCredentials(ctx, st); err == nil && cred.NodeID != "" && cred.NodeToken != "" {
-				gwReg = true
-			}
-			if gwClient != nil {
-				gwConn = gwClient.Connected()
-			}
-		}
 		fwOK, fwDetail := true, ""
 		if cfg.HasFirewallService() {
 			fwOK, fwDetail = agent.FirewallOK()
 		}
+		egressResult, egressChecked := egress.Last()
 		return readiness.Input{
-			Cfg: cfg, IdentityConfigured: true, GatewayRegistered: gwReg, GatewayConnected: gwConn,
-			WireGuardOK: wgOK, StealthListening: stealthOK, FirewallOK: fwOK, FirewallDetail: fwDetail,
+			Cfg: cfg, IdentityConfigured: true, GatewayRegistered: gw.Registered(), GatewayConnected: gw.Connected(),
+			WireGuardOK: wgm.Up(), EgressChecked: egressChecked, EgressOK: egressResult.OK, EgressDetail: egressResult.Detail,
+			StealthListening: stealthOK, FirewallOK: fwOK, FirewallDetail: fwDetail,
 			DropState: dropService.Snapshot().State,
 		}
 	})
@@ -328,11 +290,7 @@ func Run(cfg *config.Config) error {
 
 	// Rotate the PQ identity weekly; a fresh hello carries the new recipient.
 	if pqKeys != nil {
-		go pqKeys.Run(ctx, time.Hour, func() {
-			if gwClient != nil {
-				gwClient.RequestHello()
-			}
-		})
+		go pqKeys.Run(ctx, time.Hour, gw.RequestHello)
 	}
 
 	srv := &http.Server{

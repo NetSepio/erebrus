@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 )
 
@@ -105,50 +106,155 @@ func SkipIPv4Host(ip net.IP) bool {
 	return ip4 != nil && (ip4[3] == 0 || ip4[3] == 255)
 }
 
-// DeriveHooks builds wg-quick PostUp/PostDown from the configured subnets.
-// outIface is the container uplink (eth0 on Compose). %i is the WG interface.
-func DeriveHooks(v4Net, v6Net *net.IPNet, outIface string) (up, down string) {
+// Rule is one firewall rule the node installs for client traffic.
+type Rule struct {
+	IPv6  bool
+	Table string   // "" is the filter table
+	Chain string   // FORWARD or POSTROUTING
+	Spec  []string // match and target, without -A/-I/-D/-C
+}
+
+// Binary is the iptables binary for the rule's address family.
+func (r Rule) Binary() string {
+	if r.IPv6 {
+		return "ip6tables"
+	}
+	return "iptables"
+}
+
+// Args returns the iptables arguments for op (-I, -D or -C).
+func (r Rule) Args(op string) []string {
+	var args []string
+	if r.Table != "" {
+		args = append(args, "-t", r.Table)
+	}
+	args = append(args, op, r.Chain)
+	return append(args, r.Spec...)
+}
+
+// WithInterface returns the rule with the wg-quick %i placeholder replaced.
+func (r Rule) WithInterface(iface string) Rule {
+	out := r
+	out.Spec = make([]string, len(r.Spec))
+	for i, v := range r.Spec {
+		out.Spec[i] = strings.ReplaceAll(v, "%i", iface)
+	}
+	return out
+}
+
+func (r Rule) command(op string) string {
+	return r.Binary() + " " + strings.Join(r.Args(op), " ")
+}
+
+// NATRules lists the FORWARD and MASQUERADE rules for the tunnel subnets.
+// wgIface may be wg-quick's %i placeholder. outIface is the uplink.
+func NATRules(v4Net, v6Net *net.IPNet, wgIface, outIface string) []Rule {
 	if outIface == "" {
 		outIface = defaultNATIF
 	}
-	upParts, downParts := v4Hooks(v4Net, outIface)
+	var rules []Rule
+	add := func(ipv6 bool, n *net.IPNet) {
+		s := n.String()
+		rules = append(rules,
+			Rule{IPv6: ipv6, Chain: "FORWARD", Spec: []string{"-i", wgIface, "-s", s, "-j", "ACCEPT"}},
+			Rule{IPv6: ipv6, Chain: "FORWARD", Spec: []string{"-o", wgIface, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"}},
+			Rule{IPv6: ipv6, Table: "nat", Chain: "POSTROUTING", Spec: []string{"-s", s, "-o", outIface, "-j", "MASQUERADE"}},
+		)
+	}
+	if v4Net != nil {
+		add(false, v4Net)
+	}
 	if v6Net != nil {
-		u, d := v6Hooks(v6Net, outIface)
-		upParts = append(upParts, u...)
-		downParts = append(downParts, d...)
+		add(true, v6Net)
+	}
+	return rules
+}
+
+// DeriveHooks builds wg-quick PostUp/PostDown from the configured subnets.
+// outIface is the uplink, normally the default-route interface. %i is the WG
+// interface.
+//
+// The rules are inserted at the top of their chains, so a host firewall that
+// ends FORWARD with a REJECT cannot shadow them, and each insert is skipped
+// when the rule is already there. PostDown deletes the same rules in reverse
+// order and tolerates rules that are already gone, so wg-quick down always
+// runs to the end.
+func DeriveHooks(v4Net, v6Net *net.IPNet, outIface string) (up, down string) {
+	rules := NATRules(v4Net, v6Net, "%i", outIface)
+	upParts := make([]string, 0, len(rules))
+	downParts := make([]string, 0, len(rules))
+	for _, r := range rules {
+		upParts = append(upParts, r.command("-C")+" 2>/dev/null || "+r.command("-I"))
+	}
+	for i := len(rules) - 1; i >= 0; i-- {
+		downParts = append(downParts, rules[i].command("-D")+" 2>/dev/null || true")
 	}
 	return strings.Join(upParts, "; "), strings.Join(downParts, "; ")
 }
 
-func v4Hooks(n *net.IPNet, outIface string) (up, down []string) {
-	if n == nil {
-		return nil, nil
+// The .env template before 2b9d8f3 (2026-09-09), the installer of that time
+// and the old Compose defaults wrote these hooks. They hard-code the uplink,
+// append behind any host REJECT and NAT either 10.0.0.0/16 or everything.
+var (
+	legacyPostUp = regexp.MustCompile(`^iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; ` +
+		`iptables -t nat -A POSTROUTING (-s 10\.0\.0\.0/16 )?-o [A-Za-z0-9_.@-]+ -j MASQUERADE;?$`)
+	legacyPostDown = regexp.MustCompile(`^iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; ` +
+		`iptables -t nat -D POSTROUTING (-s 10\.0\.0\.0/16 )?-o [A-Za-z0-9_.@-]+ -j MASQUERADE;?$`)
+)
+
+// IsLegacyPostUp reports whether s is a PostUp hook from the old templates.
+func IsLegacyPostUp(s string) bool { return legacyPostUp.MatchString(normalizeHook(s)) }
+
+// IsLegacyPostDown reports whether s is a PostDown hook from the old templates.
+func IsLegacyPostDown(s string) bool { return legacyPostDown.MatchString(normalizeHook(s)) }
+
+func normalizeHook(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0] {
+		s = s[1 : len(s)-1]
 	}
-	s := n.String()
-	up = []string{
-		fmt.Sprintf("iptables -A FORWARD -i %%i -s %s -j ACCEPT", s),
-		"iptables -A FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-		fmt.Sprintf("iptables -t nat -A POSTROUTING -s %s -o %s -j MASQUERADE", s, outIface),
-	}
-	down = []string{
-		fmt.Sprintf("iptables -D FORWARD -i %%i -s %s -j ACCEPT", s),
-		"iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-		fmt.Sprintf("iptables -t nat -D POSTROUTING -s %s -o %s -j MASQUERADE", s, outIface),
-	}
-	return up, down
+	s = strings.Join(strings.Fields(s), " ")
+	return strings.ReplaceAll(s, " ;", ";")
 }
 
-func v6Hooks(n *net.IPNet, outIface string) (up, down []string) {
-	s := n.String()
-	up = []string{
-		fmt.Sprintf("ip6tables -A FORWARD -i %%i -s %s -j ACCEPT", s),
-		"ip6tables -A FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-		fmt.Sprintf("ip6tables -t nat -A POSTROUTING -s %s -o %s -j MASQUERADE", s, outIface),
+// MasqueradesSubnet reports whether a custom PostUp appears to NAT the tunnel
+// subnet: it has a MASQUERADE rule that is either unrestricted or names the
+// subnet. It is a heuristic for an operator warning, not a parser.
+func MasqueradesSubnet(postUp string, n *net.IPNet) bool {
+	for _, cmd := range strings.Split(postUp, ";") {
+		f := strings.Fields(cmd)
+		if !containsWord(f, "MASQUERADE") {
+			continue
+		}
+		src := ""
+		for i := 0; i+1 < len(f); i++ {
+			if f[i] == "-s" || f[i] == "--source" {
+				src = f[i+1]
+			}
+		}
+		if src == "" || n == nil {
+			return true
+		}
+		if _, sn, err := net.ParseCIDR(src); err == nil && Overlaps(sn, n) {
+			return true
+		}
 	}
-	down = []string{
-		fmt.Sprintf("ip6tables -D FORWARD -i %%i -s %s -j ACCEPT", s),
-		"ip6tables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-		fmt.Sprintf("ip6tables -t nat -D POSTROUTING -s %s -o %s -j MASQUERADE", s, outIface),
+	return false
+}
+
+func containsWord(fields []string, w string) bool {
+	for _, f := range fields {
+		if f == w {
+			return true
+		}
 	}
-	return up, down
+	return false
+}
+
+// Overlaps reports whether two networks share any address.
+func Overlaps(a, b *net.IPNet) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Contains(b.IP) || b.Contains(a.IP)
 }

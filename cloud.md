@@ -11,7 +11,7 @@ Apply these rules at both the cloud security group and the host firewall. If the
 | `51820/udp` | VPN clients | Direct WireGuard tunnel |
 | `443/tcp` and `443/udp` | VPN clients using stealth | VLESS + REALITY over TCP and Hysteria2 over UDP |
 | `9080/tcp` | Erebrus gateway and authorized monitoring hosts | Node API, status, and metrics over TLS 1.3 |
-| `9002/tcp` | Network peers | libp2p discovery listener |
+| `9002/tcp` | Network peers, only with `P2P_ENABLED=true` | Optional libp2p discovery listener, off by default |
 | `4001/tcp` and `4001/udp` | IPFS peers, on Drop nodes only | Kubo swarm |
 
 Keep Kubo’s admin port `5001` and its raw gateway port `8080` on the private Compose network. For the node API, allow TLS to reach the node so the gateway can verify its pinned certificate.

@@ -16,6 +16,8 @@ const (
 	TypeUsageReport   = "usage_report"
 	TypeCommand       = "command"
 	TypeCommandResult = "command_result"
+	// TypeProbeResult is gateway → node, v2.1 (I5).
+	TypeProbeResult = "probe_result"
 )
 
 // Command actions (v2.0).
@@ -55,9 +57,14 @@ type Spec struct {
 
 // Capabilities advertises optional node features.
 type Capabilities struct {
-	AccessMode string          `json:"access_mode,omitempty"` // private | public
+	// AccessMode is private or public; empty lets the registration token
+	// decide (v2.1).
+	AccessMode string          `json:"access_mode,omitempty"`
 	Drop       *DropCapability `json:"drop,omitempty"`
 	PQ         *PQCapability   `json:"pq,omitempty"` // additive; absent on older nodes
+	// Services carries vpn: active | degraded | down (v2.1, I6). The
+	// top-level services map carries the same value for older gateways.
+	Services map[string]string `json:"services,omitempty"`
 }
 
 // DropCapability advertises stable Drop feature flags.
@@ -115,10 +122,34 @@ type Hello struct {
 	Services          map[string]string `json:"services,omitempty"`
 }
 
-// HelloAck is the gateway's response to hello.
+// HelloAck is the gateway's response to hello. The v2.1 fields (I4) are the
+// address the gateway saw the node connect from and its GeoIP location;
+// each is omitted when empty.
 type HelloAck struct {
-	HeartbeatIntervalSec int `json:"heartbeat_interval_sec"`
+	HeartbeatIntervalSec int    `json:"heartbeat_interval_sec"`
+	ObservedIP           string `json:"observed_ip,omitempty"`
+	Country              string `json:"country,omitempty"`
+	City                 string `json:"city,omitempty"`
 }
+
+// ProbeResult is gateway → node, v2.1 (I5): the result of the gateway's
+// traffic probe of this node. Error is one of the ProbeError values, or ""
+// when OK. Protocols maps each carrier to "ok" or "unreachable".
+type ProbeResult struct {
+	OK        bool              `json:"ok"`
+	Error     string            `json:"error"`
+	CheckedAt string            `json:"checked_at"`
+	Protocols map[string]string `json:"protocols,omitempty"`
+}
+
+// Probe failure codes (I5).
+const (
+	ProbeProvisionFailed = "provision_failed"
+	ProbeNoHandshake     = "no_handshake"
+	ProbeNoDNS           = "no_dns"
+	ProbeNoEgress        = "no_egress"
+	ProbeWrongExitIP     = "wrong_exit_ip"
+)
 
 // Load is the node's coarse load snapshot.
 type Load struct {
@@ -143,13 +174,14 @@ type Speedtest struct {
 
 // Heartbeat is sent every heartbeat_interval_sec.
 type Heartbeat struct {
-	TS        int64             `json:"ts"`
-	Status    string            `json:"status"` // online | draining
-	Load      Load              `json:"load"`
-	Speedtest Speedtest         `json:"speedtest"`
-	Versions  map[string]string `json:"versions"`
-	Services  map[string]string `json:"services,omitempty"`
-	Drop      *DropStatus       `json:"drop,omitempty"`
+	Capabilities *Capabilities     `json:"capabilities,omitempty"`
+	TS           int64             `json:"ts"`
+	Status       string            `json:"status"` // online | draining
+	Load         Load              `json:"load"`
+	Speedtest    Speedtest         `json:"speedtest"`
+	Versions     map[string]string `json:"versions"`
+	Services     map[string]string `json:"services,omitempty"`
+	Drop         *DropStatus       `json:"drop,omitempty"`
 }
 
 // DropStatus reports Kubo health and capacity to the gateway.

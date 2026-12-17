@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -51,7 +52,9 @@ type Peer struct {
 // Open opens (creating if necessary) the SQLite database at path and applies
 // migrations. Busy timeout + WAL keep concurrent reads smooth.
 func Open(path string) (*Store, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", path)
+	// secure_delete overwrites deleted content, so removed PSKs, PQ
+	// identities and node tokens do not linger in free pages.
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=secure_delete(1)", path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -226,6 +229,63 @@ func (s *Store) DeletePeer(ctx context.Context, id string) error {
 	return err
 }
 
+// DisablePeers turns peers off without deleting them. The gateway enables a
+// peer again by provisioning it.
+func (s *Store) DisablePeers(ctx context.Context, ids []string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `UPDATE peers SET enabled=0, wg_synced=0 WHERE id=?`, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// TrimPeerKeys strips whitespace that versions before 7f5d0e4 stored around
+// WireGuard keys. A row whose trimmed key collides with another row is
+// disabled instead. It returns the ids it changed.
+func (s *Store) TrimPeerKeys(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, wg_public_key, wg_preshared_key FROM peers
+		 WHERE enabled = 1 AND (wg_public_key != trim(wg_public_key, ' '||char(9,10,13))
+		    OR wg_preshared_key != trim(wg_preshared_key, ' '||char(9,10,13)))`)
+	if err != nil {
+		return nil, err
+	}
+	type padded struct{ id, pub, psk string }
+	var todo []padded
+	for rows.Next() {
+		var p padded
+		if err := rows.Scan(&p.id, &p.pub, &p.psk); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		todo = append(todo, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var changed []string
+	for _, p := range todo {
+		_, err := s.db.ExecContext(ctx,
+			`UPDATE peers SET wg_public_key=?, wg_preshared_key=?, wg_synced=0 WHERE id=?`,
+			strings.TrimSpace(p.pub), strings.TrimSpace(p.psk), p.id)
+		if err != nil {
+			// Most likely the trimmed key is already stored under another id.
+			if _, derr := s.db.ExecContext(ctx, `UPDATE peers SET enabled=0, wg_synced=0 WHERE id=?`, p.id); derr != nil {
+				return changed, derr
+			}
+		}
+		changed = append(changed, p.id)
+	}
+	return changed, nil
+}
+
 // UpsertPeer creates or updates a peer, allocating a WireGuard IP from subnet
 // on first creation. The whole operation runs in one immediate transaction so
 // IP allocation is race-free even under concurrent calls. On update, the
@@ -243,17 +303,24 @@ func (s *Store) UpsertPeer(ctx context.Context, in *Peer, subnet string, gen Gen
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	// Reconnect: gateway should reuse the same peer id, but if a new id is sent
-	// with an already-registered WG public key, update the existing peer instead
-	// of failing the UNIQUE constraint.
+	// A WireGuard key already held under another peer id moves to the id in
+	// this request: the row is re-keyed in the same transaction, keeping its
+	// address and proxy credentials. A later DELETE of the new id then removes
+	// the tunnel, and a DELETE of the old id no longer reaches it.
 	if existing == nil && in.WGPublicKey != "" {
 		byKey, keyErr := txGetPeerByWGPublicKey(ctx, tx, in.WGPublicKey)
 		if keyErr != nil && !errors.Is(keyErr, sql.ErrNoRows) {
 			return nil, keyErr
 		}
 		if byKey != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE peers SET id=? WHERE id=?`, in.ID, byKey.ID); err != nil {
+				return nil, err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE carrier_credentials SET peer_id=? WHERE peer_id=?`, in.ID, byKey.ID); err != nil {
+				return nil, err
+			}
+			byKey.ID = in.ID
 			existing = byKey
-			in.ID = byKey.ID
 		}
 	}
 

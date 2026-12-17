@@ -14,7 +14,7 @@ func TestStartupRequiresReadableAPICertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := &config.Config{StateDir: t.TempDir(), Mnemonic: mnemonic, HTTPPort: "invalid"}
+	cfg := &config.Config{StateDir: t.TempDir(), Mnemonic: mnemonic, HTTPPort: "invalid", WGEndpointHost: "127.0.0.1"}
 	st, err := store.Open(cfg.DBPath())
 	if err != nil {
 		t.Fatal(err)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/NetSepio/erebrus/internal/api"
 	"github.com/NetSepio/erebrus/internal/config"
+	"github.com/NetSepio/erebrus/internal/netenv"
 	"github.com/NetSepio/erebrus/internal/pq"
 	"github.com/NetSepio/erebrus/internal/stealth"
 	"github.com/NetSepio/erebrus/internal/store"
@@ -36,6 +37,41 @@ type Service struct {
 	// pqKeys opens sealed PSKs; nil means this node does not accept them.
 	pqKeys *pq.Keyring
 	nodeID string
+
+	// egress is the egress self-check; nil leaves services.vpn at active
+	// while WireGuard is up.
+	egress EgressStatus
+}
+
+// EgressStatus reports the most recent egress self-check.
+type EgressStatus interface {
+	Last() (netenv.EgressResult, bool)
+}
+
+// SetEgress sets the egress self-check that VPNState consults.
+func (s *Service) SetEgress(e EgressStatus) { s.egress = e }
+
+// VPN states reported in services.vpn (I6).
+const (
+	VPNActive   = "active"
+	VPNDegraded = "degraded"
+	VPNDown     = "down"
+)
+
+// VPNState is the live services.vpn value: down while the WireGuard
+// interface is not up, degraded while the egress self-check has not passed,
+// active otherwise.
+func (s *Service) VPNState() string {
+	if !s.wg.Up() {
+		return VPNDown
+	}
+	if s.egress == nil {
+		return VPNActive
+	}
+	if last, ok := s.egress.Last(); !ok || !last.OK {
+		return VPNDegraded
+	}
+	return VPNActive
 }
 
 // New constructs the node service. stealthMgr may be nil when the stealth
@@ -55,7 +91,9 @@ func (s *Service) SetPQ(keys *pq.Keyring, nodeID string) {
 func (s *Service) SetAPIStatusHook(fn func(string)) { s.apiStatus = fn }
 
 // ResyncPeers deletes local peers not present in the authoritative peer_ids list
-// from the gateway. Returns peer ids the gateway listed that are missing locally.
+// from the gateway, applying WireGuard once for the whole batch. Probe peers
+// are never deleted here: the gateway does not list them. Returns peer ids
+// the gateway listed that are missing locally.
 func (s *Service) ResyncPeers(ctx context.Context, keep []string) ([]string, error) {
 	want := map[string]struct{}{}
 	for _, id := range keep {
@@ -66,12 +104,20 @@ func (s *Service) ResyncPeers(ctx context.Context, keep []string) ([]string, err
 		return nil, err
 	}
 	have := map[string]struct{}{}
+	var drop []string
 	for _, p := range peers {
 		have[p.ID] = struct{}{}
-		if _, ok := want[p.ID]; !ok {
-			if err := s.DeletePeer(ctx, p.ID); err != nil {
-				return nil, err
-			}
+		if _, ok := want[p.ID]; !ok && !IsProbePeer(p.ID) {
+			drop = append(drop, p.ID)
+		}
+	}
+	if len(drop) > 0 {
+		if err := s.wg.DeletePeers(ctx, drop); err != nil {
+			return nil, err
+		}
+		if s.metrics != nil {
+			s.metrics.PeerDeprovisioned.Add(float64(len(drop)))
+			s.updatePeerGauge(ctx)
 		}
 	}
 	var missing []string
@@ -101,8 +147,8 @@ func (s *Service) Stats(ctx context.Context) (*api.NodeStats, error) {
 		Region:         s.cfg.Region,
 		Zone:           s.cfg.Zone,
 		Protocols:      protocols,
-		TotalPeers:     len(peers),
-		ConnectedPeers: live.Connected,
+		TotalPeers:     len(clientPeers(peers)),
+		ConnectedPeers: clientConnected(s.wg.PeerTransfers(), probeKeys(peers), time.Now()),
 		RxBytes:        live.RxBytes,
 		TxBytes:        live.TxBytes,
 		UptimeSec:      int64(time.Since(s.startedAt).Seconds()),
@@ -264,7 +310,7 @@ func (s *Service) buildBundle(p *store.Peer) (*api.CredentialBundle, error) {
 	}
 	bundle := &api.CredentialBundle{
 		BundleVersion: api.BundleVersion,
-		NodeID:        s.cfg.NodeID,
+		NodeID:        s.cfg.CurrentNodeID(),
 		ID:            p.ID,
 		IssuedAt:      time.Now().Unix(),
 		ExpiresAt:     p.ExpiresAt,
@@ -302,7 +348,7 @@ func (s *Service) updatePeerGauge(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	s.metrics.WGPeers.Set(float64(len(peers)))
+	s.metrics.WGPeers.Set(float64(len(clientPeers(peers))))
 }
 
 func randomToken(n int) string {
