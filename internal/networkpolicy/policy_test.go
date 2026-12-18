@@ -18,6 +18,12 @@ func allowSnapshot() Snapshot {
 	}
 }
 
+func TestMeshAdmissionStaysClosed(t *testing.T) {
+	if MeshAdmissionEnabled() {
+		t.Fatal("direct and relay mesh admission is enabled")
+	}
+}
+
 func TestRulesAllowMemberGrant(t *testing.T) {
 	lines, err := Rules(allowSnapshot())
 	if err != nil {
