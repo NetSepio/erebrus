@@ -5,6 +5,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/NetSepio/erebrus/internal/netcidr"
 )
 
 const canonicalHello = `{
@@ -196,6 +199,50 @@ func TestParseV21Messages(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(canonicalResyncArgs), &args); err != nil || args.PeerIDs == nil || !args.ConfirmEmpty {
 		t.Fatalf("resync args = %+v, %v", args, err)
+	}
+}
+
+func TestHelloAckAuthoritativeAccessMode(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	c := New("https://gateway.example", "node", "tok", nil, nil, nil)
+	if got := c.PeerForwarding(); got.Reason != "missing" || !netcidr.IsolationEnabled(got, now) {
+		t.Fatalf("before hello_ack = %+v", got)
+	}
+	allow := `{"type":"hello_ack","data":{"heartbeat_interval_sec":30,"authoritative_access_mode":{"mode":"private","forwarding":"legacy","reason":"ok","as_of":"2026-12-18T11:00:00Z","fresh_until":"2026-12-18T13:00:00Z"}}}`
+	if err := c.handleFrame(t.Context(), nil, []byte(allow)); err != nil {
+		t.Fatal(err)
+	}
+	if netcidr.IsolationEnabled(c.PeerForwarding(), now) {
+		t.Fatalf("fresh legacy private stored as deny: %+v", c.PeerForwarding())
+	}
+	v4, err := netcidr.ParseIPv4Subnet("100.64.0.1/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, _ := netcidr.DeriveHooks(v4, nil, "eth0")
+	if !strings.Contains(up, "-i %i -o %i -j DROP") {
+		t.Fatalf("default hooks dropped isolation before a loaded decision: %s", up)
+	}
+
+	if err := c.handleFrame(t.Context(), nil, []byte(`{"type":"hello_ack","data":{"heartbeat_interval_sec":30}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.PeerForwarding(); got.Reason != "missing" || !netcidr.IsolationEnabled(got, now) {
+		t.Fatalf("missing object = %+v", got)
+	}
+	public := `{"type":"hello_ack","data":{"authoritative_access_mode":{"mode":"public","forwarding":"legacy","reason":"ok","fresh_until":"2026-12-18T13:00:00Z"}}}`
+	if err := c.handleFrame(t.Context(), nil, []byte(public)); err != nil {
+		t.Fatal(err)
+	}
+	if !netcidr.IsolationEnabled(c.PeerForwarding(), now) {
+		t.Fatal("public authoritative mode opened forwarding")
+	}
+	empty := `{"type":"hello_ack","data":{"authoritative_access_mode":{}}}`
+	if err := c.handleFrame(t.Context(), nil, []byte(empty)); err != nil {
+		t.Fatal(err)
+	}
+	if !netcidr.IsolationEnabled(c.PeerForwarding(), now) {
+		t.Fatal("empty authoritative mode opened forwarding")
 	}
 }
 

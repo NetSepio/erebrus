@@ -196,11 +196,25 @@ func TestLoadDerivesNATFromOperatorSubnet(t *testing.T) {
 }
 
 func TestLoadKeepsExplicitPostUp(t *testing.T) {
-	t.Setenv("WG_POST_UP", "iptables -t nat -A POSTROUTING -o eth1 -j MASQUERADE")
-	t.Setenv("WG_POST_DOWN", "iptables -t nat -D POSTROUTING -o eth1 -j MASQUERADE")
+	const opUp = "iptables -t nat -A POSTROUTING -o eth1 -j MASQUERADE"
+	const opDown = "iptables -t nat -D POSTROUTING -o eth1 -j MASQUERADE"
+	t.Setenv("WG_POST_UP", opUp)
+	t.Setenv("WG_POST_DOWN", opDown)
+	t.Setenv("WG_IPv6_SUBNET", "")
+	t.Setenv("EREBRUS_ACCESS", "public")
 	c := Load()
-	if c.WGPostUp != "iptables -t nat -A POSTROUTING -o eth1 -j MASQUERADE" {
+	wantUp := "iptables -C FORWARD -i %i -o %i -j DROP 2>/dev/null || iptables -I FORWARD -i %i -o %i -j DROP; " +
+		"ip6tables -C FORWARD -i %i -o %i -j DROP 2>/dev/null || ip6tables -I FORWARD -i %i -o %i -j DROP; " + opUp
+	wantDown := "ip6tables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true; " +
+		"iptables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true; " + opDown
+	if c.WGPostUp != wantUp {
 		t.Fatalf("explicit PostUp overwritten: %s", c.WGPostUp)
+	}
+	if c.WGPostDown != wantDown {
+		t.Fatalf("explicit PostDown overwritten: %s", c.WGPostDown)
+	}
+	if c.WGHooksDerived() || strings.Count(c.WGPostUp, "MASQUERADE") != 1 {
+		t.Fatalf("operator MASQUERADE rewritten: derived=%v %s", c.WGHooksDerived(), c.WGPostUp)
 	}
 }
 

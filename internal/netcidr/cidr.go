@@ -8,6 +8,7 @@ import (
 	"net"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const (
@@ -146,8 +147,70 @@ func (r Rule) command(op string) string {
 	return r.Binary() + " " + strings.Join(r.Args(op), " ")
 }
 
+func (r Rule) insertCommand() string {
+	return r.command("-C") + " 2>/dev/null || " + r.command("-I")
+}
+
+func (r Rule) deleteCommand() string {
+	return r.command("-D") + " 2>/dev/null || true"
+}
+
+// PeerForwarding is the gateway's instruction for same-tunnel member
+// forwarding. Mode is closed or private. Forwarding is deny or legacy.
+// Reason is ok, missing, stale, or unverified. The node's own access mode
+// is not an input.
+type PeerForwarding struct {
+	Mode       string
+	Forwarding string
+	Reason     string
+	FreshUntil time.Time
+}
+
+// IsolationEnabled reports whether same-tunnel forwarding is denied.
+// It is false only for a fresh legacy allow on a private node. A zero
+// PeerForwarding denies.
+func IsolationEnabled(p PeerForwarding, now time.Time) bool {
+	if p.Forwarding == "legacy" && p.Reason == "ok" && p.Mode == "private" &&
+		!p.FreshUntil.IsZero() && p.FreshUntil.After(now) {
+		return false
+	}
+	return true
+}
+
+func sameTunnelDropRule(ipv6 bool, wgIface string) Rule {
+	return Rule{IPv6: ipv6, Chain: "FORWARD", Spec: []string{"-i", wgIface, "-o", wgIface, "-j", "DROP"}}
+}
+
+func isSameTunnelDrop(r Rule) bool {
+	if r.Table != "" || r.Chain != "FORWARD" {
+		return false
+	}
+	in, out, target := "", "", ""
+	for i := 0; i < len(r.Spec); i++ {
+		switch r.Spec[i] {
+		case "-i":
+			if i+1 < len(r.Spec) {
+				in = r.Spec[i+1]
+			}
+		case "-o":
+			if i+1 < len(r.Spec) {
+				out = r.Spec[i+1]
+			}
+		case "-j":
+			if i+1 < len(r.Spec) {
+				target = r.Spec[i+1]
+			}
+		}
+	}
+	return target == "DROP" && in != "" && in == out
+}
+
 // NATRules lists the FORWARD and MASQUERADE rules for the tunnel subnets.
 // wgIface may be wg-quick's %i placeholder. outIface is the uplink.
+//
+// Each family ends with a same-tunnel FORWARD DROP. DeriveHooks inserts with
+// -I in slice order, so that DROP is the last FORWARD rule and lands at the
+// head of FORWARD, ahead of both accepts.
 func NATRules(v4Net, v6Net *net.IPNet, wgIface, outIface string) []Rule {
 	if outIface == "" {
 		outIface = defaultNATIF
@@ -159,6 +222,7 @@ func NATRules(v4Net, v6Net *net.IPNet, wgIface, outIface string) []Rule {
 			Rule{IPv6: ipv6, Chain: "FORWARD", Spec: []string{"-i", wgIface, "-s", s, "-j", "ACCEPT"}},
 			Rule{IPv6: ipv6, Chain: "FORWARD", Spec: []string{"-o", wgIface, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"}},
 			Rule{IPv6: ipv6, Table: "nat", Chain: "POSTROUTING", Spec: []string{"-s", s, "-o", outIface, "-j", "MASQUERADE"}},
+			sameTunnelDropRule(ipv6, wgIface),
 		)
 	}
 	if v4Net != nil {
@@ -170,9 +234,31 @@ func NATRules(v4Net, v6Net *net.IPNet, wgIface, outIface string) []Rule {
 	return rules
 }
 
+func omitSameTunnelDrop(rules []Rule) []Rule {
+	out := make([]Rule, 0, len(rules))
+	for _, r := range rules {
+		if !isSameTunnelDrop(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func hookScripts(rules []Rule) (up, down string) {
+	upParts := make([]string, 0, len(rules))
+	downParts := make([]string, 0, len(rules))
+	for _, r := range rules {
+		upParts = append(upParts, r.insertCommand())
+	}
+	for i := len(rules) - 1; i >= 0; i-- {
+		downParts = append(downParts, rules[i].deleteCommand())
+	}
+	return strings.Join(upParts, "; "), strings.Join(downParts, "; ")
+}
+
 // DeriveHooks builds wg-quick PostUp/PostDown from the configured subnets.
-// outIface is the uplink, normally the default-route interface. %i is the WG
-// interface.
+// Same-tunnel forwarding is denied. outIface is the uplink, normally the
+// default-route interface. %i is the WG interface.
 //
 // The rules are inserted at the top of their chains, so a host firewall that
 // ends FORWARD with a REJECT cannot shadow them, and each insert is skipped
@@ -180,16 +266,81 @@ func NATRules(v4Net, v6Net *net.IPNet, wgIface, outIface string) []Rule {
 // order and tolerates rules that are already gone, so wg-quick down always
 // runs to the end.
 func DeriveHooks(v4Net, v6Net *net.IPNet, outIface string) (up, down string) {
+	return DeriveHooksWith(v4Net, v6Net, outIface, PeerForwarding{}, time.Time{})
+}
+
+// DeriveHooksWith is DeriveHooks but omits the same-tunnel DROP when
+// isolation is disabled. The default DeriveHooks path keeps the DROP.
+func DeriveHooksWith(v4Net, v6Net *net.IPNet, outIface string, p PeerForwarding, now time.Time) (up, down string) {
 	rules := NATRules(v4Net, v6Net, "%i", outIface)
-	upParts := make([]string, 0, len(rules))
-	downParts := make([]string, 0, len(rules))
-	for _, r := range rules {
-		upParts = append(upParts, r.command("-C")+" 2>/dev/null || "+r.command("-I"))
+	if !IsolationEnabled(p, now) {
+		rules = omitSameTunnelDrop(rules)
 	}
-	for i := len(rules) - 1; i >= 0; i-- {
-		downParts = append(downParts, rules[i].command("-D")+" 2>/dev/null || true")
+	return hookScripts(rules)
+}
+
+func sameTunnelDropRules(ipv6 bool) []Rule {
+	rules := []Rule{sameTunnelDropRule(false, "%i")}
+	if ipv6 {
+		rules = append(rules, sameTunnelDropRule(true, "%i"))
 	}
-	return strings.Join(upParts, "; "), strings.Join(downParts, "; ")
+	return rules
+}
+
+// EnsureSameTunnelDrop prepends the same-tunnel FORWARD DROP to a custom
+// hook and the matching deletes to PostDown. The operator's other commands,
+// including MASQUERADE, are left in place. ipv6 adds the ip6tables rule.
+// A later call replaces any DROP commands this function added.
+func EnsureSameTunnelDrop(postUp, postDown string, ipv6 bool) (string, string) {
+	upDrop, downDrop := sameTunnelDropCommandList(true)
+	postUp = removeCommands(postUp, upDrop)
+	postDown = removeCommands(postDown, downDrop)
+	upPrefix, downPrefix := hookScripts(sameTunnelDropRules(ipv6))
+	return joinHooks(upPrefix, postUp), joinHooks(downPrefix, postDown)
+}
+
+func sameTunnelDropCommandList(ipv6 bool) (up, down []string) {
+	for _, r := range sameTunnelDropRules(ipv6) {
+		up = append(up, r.insertCommand())
+		down = append(down, r.deleteCommand())
+	}
+	return up, down
+}
+
+func removeCommands(script string, cmds []string) string {
+	drop := make(map[string]struct{}, len(cmds))
+	for _, c := range cmds {
+		drop[c] = struct{}{}
+	}
+	parts := strings.Split(script, ";")
+	kept := make([]string, 0, len(parts))
+	removed := false
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := drop[trimmed]; ok {
+			removed = true
+			continue
+		}
+		kept = append(kept, trimmed)
+	}
+	if !removed {
+		return strings.TrimSpace(script)
+	}
+	return strings.Join(kept, "; ")
+}
+
+func joinHooks(a, b string) string {
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	return a + "; " + b
 }
 
 // The .env template before 2b9d8f3 (2026-09-09), the installer of that time

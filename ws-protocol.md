@@ -216,6 +216,14 @@ A node that worked out its own address (`WG_ENDPOINT_HOST` unset) stores a
 different `observed_ip` and advertises it after its next restart. A node with
 an explicit `WG_ENDPOINT_HOST` only logs a warning.
 
+### `hello_ack.authoritative_access_mode` (gateway → node)
+
+`hello_ack` may include `authoritative_access_mode` with `mode`, `forwarding`,
+`reason`, `as_of`, and `fresh_until`. The node denies same-tunnel forwarding
+unless `forwarding` is `legacy`, `reason` is `ok`, `mode` is `private`, and
+`fresh_until` is in the future. A missing object denies. The node does not
+treat its own `EREBRUS_ACCESS` as that decision.
+
 ### `probe_result` (gateway → node, new message)
 
 The result of the gateway's traffic probe of this node:

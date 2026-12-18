@@ -101,6 +101,7 @@ func Apply(cfg *config.Config, sys System) error {
 		cfg.DeriveWGHooks()
 		cfg.NoteDerived("WG_POST_UP", "derived", "NAT and FORWARD rules for the tunnel subnet via "+uplink)
 	} else {
+		cfg.WGPostUp, cfg.WGPostDown = netcidr.EnsureSameTunnelDrop(cfg.WGPostUp, cfg.WGPostDown, cfg.WGIPv6Subnet != "")
 		cfg.NoteDerived("WG_POST_UP", "custom", "env")
 		if v4, err := netcidr.ParseIPv4Subnet(cfg.WGIPv4Subnet); err == nil && !netcidr.MasqueradesSubnet(cfg.WGPostUp, v4) {
 			warn(fmt.Sprintf("the custom WG_POST_UP has no MASQUERADE rule for the tunnel subnet %s; client traffic may not reach the internet. "+

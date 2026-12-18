@@ -137,7 +137,8 @@ func TestApplyReplacesLegacyTemplateHooks(t *testing.T) {
 	if err := Apply(cfg, oracleHost()); err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.WGHooksDerived() || !strings.Contains(cfg.WGPostUp, "-I FORWARD") || !strings.Contains(cfg.WGPostUp, "-s 100.64.0.0/24 -o ens3") {
+	if !cfg.WGHooksDerived() || !strings.Contains(cfg.WGPostUp, "-I FORWARD") || !strings.Contains(cfg.WGPostUp, "-s 100.64.0.0/24 -o ens3") ||
+		!strings.Contains(cfg.WGPostUp, "-i %i -o %i -j DROP") {
 		t.Fatalf("legacy hooks not replaced: %s", cfg.WGPostUp)
 	}
 	if strings.Contains(cfg.WGPostDown, "-o eth0") {
@@ -157,8 +158,12 @@ func TestApplyKeepsCustomHooksAndWarnsWithoutMasquerade(t *testing.T) {
 	if err := Apply(cfg, oracleHost()); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.WGPostUp != "iptables -A FORWARD -i %i -j ACCEPT" || cfg.WGHooksDerived() {
-		t.Fatalf("custom hook replaced: %s", cfg.WGPostUp)
+	const opUp = "iptables -A FORWARD -i %i -j ACCEPT"
+	const opDown = "iptables -D FORWARD -i %i -j ACCEPT"
+	wantUp := "iptables -C FORWARD -i %i -o %i -j DROP 2>/dev/null || iptables -I FORWARD -i %i -o %i -j DROP; " + opUp
+	wantDown := "iptables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true; " + opDown
+	if cfg.WGPostUp != wantUp || cfg.WGPostDown != wantDown || cfg.WGHooksDerived() {
+		t.Fatalf("custom hook replaced:\n up   %s\n down %s", cfg.WGPostUp, cfg.WGPostDown)
 	}
 	if !hasWarning(cfg, "no MASQUERADE rule for the tunnel subnet") {
 		t.Fatalf("no warning: %v", cfg.Mode.Warnings)

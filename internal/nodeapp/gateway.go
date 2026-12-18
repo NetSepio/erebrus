@@ -12,6 +12,7 @@ import (
 
 	"github.com/NetSepio/erebrus/internal/config"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
+	"github.com/NetSepio/erebrus/internal/netcidr"
 	"github.com/NetSepio/erebrus/internal/node"
 	"github.com/NetSepio/erebrus/internal/store"
 )
@@ -44,6 +45,10 @@ type gatewayRuntime struct {
 	mu         sync.RWMutex
 	client     *gatewayclient.Client
 	probe      *probeStatus
+	// peerForward is the last hello_ack decision. It is not applied to the
+	// interface: boot hooks stay isolated until a fresh legacy allow is
+	// loaded into them, and this path does not do that.
+	peerForward atomic.Value // netcidr.PeerForwarding
 }
 
 // probeStatus is the last traffic-probe result shown under probe in
@@ -118,6 +123,7 @@ func (g *gatewayRuntime) Run(ctx context.Context) {
 	client := gatewayclient.New(g.cfg.GatewayURL, nodeID, nodeToken, g.bridge, g.bridge, g.bridge.Status)
 	client.SetTokenRefresher(g.refreshToken)
 	client.SetHelloAckHandler(func(ack gatewayclient.HelloAck) {
+		g.noteAuthoritativeAccess(ack)
 		g.checkObservedIP(ctx, "hello_ack", ack.ObservedIP)
 	})
 	client.SetProbeResultHandler(g.onProbeResult)
@@ -228,6 +234,22 @@ func (g *gatewayRuntime) refreshToken(ctx context.Context) (string, error) {
 		slog.Warn("persist refreshed gateway token failed", "err", err)
 	}
 	return tok, nil
+}
+
+// noteAuthoritativeAccess stores the gateway decision. It does not change
+// PostUp or remove the same-tunnel DROP.
+func (g *gatewayRuntime) noteAuthoritativeAccess(ack gatewayclient.HelloAck) {
+	g.peerForward.Store(ack.PeerForwarding())
+}
+
+// peerForwarding returns the stored decision. No hello_ack yet is missing,
+// which denies same-tunnel forwarding.
+func (g *gatewayRuntime) peerForwarding() netcidr.PeerForwarding {
+	v, ok := g.peerForward.Load().(netcidr.PeerForwarding)
+	if !ok {
+		return netcidr.PeerForwarding{Reason: "missing"}
+	}
+	return v
 }
 
 // checkObservedIP compares the address the gateway saw (I4) with the one the

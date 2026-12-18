@@ -6,7 +6,13 @@
 // ws-protocol.md first, then both repos.
 package gatewayclient
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+	"time"
+
+	"github.com/NetSepio/erebrus/internal/netcidr"
+)
 
 // Message types.
 const (
@@ -122,14 +128,42 @@ type Hello struct {
 	Services          map[string]string `json:"services,omitempty"`
 }
 
+// AuthoritativeAccessMode is the gateway's same-tunnel forwarding decision.
+// A missing object denies. The node does not substitute its own EREBRUS_ACCESS.
+type AuthoritativeAccessMode struct {
+	Mode       string `json:"mode,omitempty"`
+	Forwarding string `json:"forwarding,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	AsOf       string `json:"as_of,omitempty"`
+	FreshUntil string `json:"fresh_until,omitempty"`
+}
+
 // HelloAck is the gateway's response to hello. The v2.1 fields (I4) are the
 // address the gateway saw the node connect from and its GeoIP location;
-// each is omitted when empty.
+// each is omitted when empty. authoritative_access_mode is the gateway's
+// same-tunnel forwarding decision; a missing object denies.
 type HelloAck struct {
-	HeartbeatIntervalSec int    `json:"heartbeat_interval_sec"`
-	ObservedIP           string `json:"observed_ip,omitempty"`
-	Country              string `json:"country,omitempty"`
-	City                 string `json:"city,omitempty"`
+	HeartbeatIntervalSec    int                      `json:"heartbeat_interval_sec"`
+	ObservedIP              string                   `json:"observed_ip,omitempty"`
+	Country                 string                   `json:"country,omitempty"`
+	City                    string                   `json:"city,omitempty"`
+	AuthoritativeAccessMode *AuthoritativeAccessMode `json:"authoritative_access_mode,omitempty"`
+}
+
+// PeerForwarding converts the gateway object. A missing object is reason
+// "missing", which denies same-tunnel forwarding.
+func (a HelloAck) PeerForwarding() netcidr.PeerForwarding {
+	if a.AuthoritativeAccessMode == nil {
+		return netcidr.PeerForwarding{Reason: "missing"}
+	}
+	m := a.AuthoritativeAccessMode
+	p := netcidr.PeerForwarding{Mode: m.Mode, Forwarding: m.Forwarding, Reason: m.Reason}
+	if raw := strings.TrimSpace(m.FreshUntil); raw != "" {
+		if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+			p.FreshUntil = ts
+		}
+	}
+	return p
 }
 
 // ProbeResult is gateway → node, v2.1 (I5): the result of the gateway's

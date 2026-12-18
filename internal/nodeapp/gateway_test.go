@@ -6,12 +6,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/NetSepio/erebrus/internal/config"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
+	"github.com/NetSepio/erebrus/internal/netcidr"
 	"github.com/NetSepio/erebrus/internal/node"
 	"github.com/NetSepio/erebrus/internal/stealth"
 	"github.com/NetSepio/erebrus/internal/wg"
@@ -171,6 +173,38 @@ func TestGatewayKeyPinWinsOverStored(t *testing.T) {
 	}
 	if _, key, _ := unpinned.NodeAuth(); key != "key" {
 		t.Fatalf("node key = %q", key)
+	}
+}
+
+func TestHelloAckAccessStoredDoesNotOpenForwarding(t *testing.T) {
+	g := &gatewayRuntime{}
+	if got := g.peerForwarding(); got.Reason != "missing" || !netcidr.IsolationEnabled(got, time.Now()) {
+		t.Fatalf("before hello_ack = %+v", got)
+	}
+	g.noteAuthoritativeAccess(gatewayclient.HelloAck{})
+	if got := g.peerForwarding(); got.Reason != "missing" || !netcidr.IsolationEnabled(got, time.Now()) {
+		t.Fatalf("missing object = %+v", got)
+	}
+	g.noteAuthoritativeAccess(gatewayclient.HelloAck{AuthoritativeAccessMode: &gatewayclient.AuthoritativeAccessMode{
+		Mode: "public", Forwarding: "legacy", Reason: "ok", FreshUntil: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}})
+	if !netcidr.IsolationEnabled(g.peerForwarding(), time.Now()) {
+		t.Fatal("public authoritative mode opened forwarding")
+	}
+	fresh := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	g.noteAuthoritativeAccess(gatewayclient.HelloAck{AuthoritativeAccessMode: &gatewayclient.AuthoritativeAccessMode{
+		Mode: "private", Forwarding: "legacy", Reason: "ok", FreshUntil: fresh,
+	}})
+	if netcidr.IsolationEnabled(g.peerForwarding(), time.Now()) {
+		t.Fatal("fresh legacy private was not stored")
+	}
+	v4, err := netcidr.ParseIPv4Subnet("100.64.0.1/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, _ := netcidr.DeriveHooks(v4, nil, "eth0")
+	if !strings.Contains(up, "-i %i -o %i -j DROP") {
+		t.Fatalf("stored allow removed the default DROP: %s", up)
 	}
 }
 

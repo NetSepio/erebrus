@@ -4,6 +4,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseIPv4Subnet(t *testing.T) {
@@ -112,6 +113,9 @@ func TestNATRulesWithInterfaceForCheck(t *testing.T) {
 	if strings.Join(nat, " ") != "-t nat -C POSTROUTING -s 100.64.0.0/24 -o eth1 -j MASQUERADE" {
 		t.Fatalf("nat args = %v", nat)
 	}
+	if got := strings.Join(rules[3].WithInterface("wg0").Args("-C"), " "); got != "-C FORWARD -i wg0 -o wg0 -j DROP" {
+		t.Fatalf("drop args = %s", got)
+	}
 }
 
 // The hooks written by the old templates (see git show 2b9d8f3) are
@@ -155,6 +159,112 @@ func TestMasqueradesSubnet(t *testing.T) {
 			t.Errorf("MasqueradesSubnet(%q) = %v, want %v", s, got, want)
 		}
 	}
+}
+
+func TestSameTunnelDropInsertedLast(t *testing.T) {
+	v4, _ := ParseIPv4Subnet("100.64.0.1/24")
+	v6, _ := ParseIPv6Subnet("fd00:64:64::1/64")
+	up, down := DeriveHooks(v4, v6, "ens3")
+	masq4 := "iptables -t nat -I POSTROUTING -s 100.64.0.0/24 -o ens3 -j MASQUERADE"
+	masq6 := "ip6tables -t nat -I POSTROUTING -s fd00:64:64::/64 -o ens3 -j MASQUERADE"
+	if !strings.Contains(up, masq4) || !strings.Contains(up, masq6) {
+		t.Fatalf("masquerade changed:\n%s", up)
+	}
+	if !lastForwardInsertIsDrop(up, "iptables") || !lastForwardInsertIsDrop(up, "ip6tables") {
+		t.Fatalf("DROP is not inserted after the accepts:\n%s", up)
+	}
+	for _, bin := range []string{"iptables", "ip6tables"} {
+		del := bin + " -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true"
+		if !strings.Contains(down, del) {
+			t.Fatalf("PostDown missing %s:\n%s", del, down)
+		}
+	}
+	if len(NATRules(v4, nil, "%i", "ens3")) != 4 || len(NATRules(v4, v6, "%i", "ens3")) != 8 {
+		t.Fatal("DROP was not appended after each family's accepts and masquerade")
+	}
+}
+
+func TestIsolationEnabled(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	fresh := now.Add(time.Minute)
+	allow := PeerForwarding{Mode: "private", Forwarding: "legacy", Reason: "ok", FreshUntil: fresh}
+	if IsolationEnabled(allow, now) {
+		t.Fatal("fresh legacy private must not isolate")
+	}
+	v4, _ := ParseIPv4Subnet("100.64.0.1/24")
+	v6, _ := ParseIPv6Subnet("fd00:64:64::1/64")
+	isolated := []PeerForwarding{
+		{},
+		{Reason: "missing"},
+		{Mode: "", Forwarding: "", Reason: ""},
+		{Mode: "public", Forwarding: "legacy", Reason: "ok", FreshUntil: fresh},
+		{Mode: "closed", Forwarding: "legacy", Reason: "ok", FreshUntil: fresh},
+		{Mode: "private", Forwarding: "deny", Reason: "ok", FreshUntil: fresh},
+		{Mode: "private", Forwarding: "legacy", Reason: "missing", FreshUntil: fresh},
+		{Mode: "private", Forwarding: "legacy", Reason: "stale", FreshUntil: fresh},
+		{Mode: "private", Forwarding: "legacy", Reason: "unverified", FreshUntil: fresh},
+		{Mode: "private", Forwarding: "legacy", Reason: "ok"},
+		{Mode: "private", Forwarding: "legacy", Reason: "ok", FreshUntil: now},
+		{Mode: "private", Forwarding: "legacy", Reason: "ok", FreshUntil: now.Add(-time.Second)},
+	}
+	for _, p := range isolated {
+		if !IsolationEnabled(p, now) {
+			t.Fatalf("IsolationEnabled(%+v) = false", p)
+		}
+		up, down := DeriveHooksWith(v4, v6, "ens3", p, now)
+		if !strings.Contains(up, "iptables -I FORWARD -i %i -o %i -j DROP") || !strings.Contains(up, "ip6tables -I FORWARD -i %i -o %i -j DROP") {
+			t.Fatalf("public/empty/missing forwarding opened:\n%+v\n%s", p, up)
+		}
+		if !strings.Contains(down, "-D FORWARD -i %i -o %i -j DROP") {
+			t.Fatalf("PostDown lost DROP for %+v:\n%s", p, down)
+		}
+		if !strings.Contains(up, "iptables -t nat -I POSTROUTING -s 100.64.0.0/24 -o ens3 -j MASQUERADE") {
+			t.Fatalf("masquerade changed for %+v:\n%s", p, up)
+		}
+	}
+	up, down := DeriveHooksWith(v4, v6, "ens3", allow, now)
+	if strings.Contains(up, "-j DROP") || strings.Contains(down, "-j DROP") {
+		t.Fatalf("legacy allow kept DROP:\n%s\n%s", up, down)
+	}
+	if !strings.Contains(up, "iptables -t nat -I POSTROUTING -s 100.64.0.0/24 -o ens3 -j MASQUERADE") ||
+		!strings.Contains(up, "ip6tables -t nat -I POSTROUTING -s fd00:64:64::/64 -o ens3 -j MASQUERADE") {
+		t.Fatalf("masquerade changed when isolation is off:\n%s", up)
+	}
+}
+
+func TestEnsureSameTunnelDropKeepsOperatorCommands(t *testing.T) {
+	const opUp = "iptables -t nat -A POSTROUTING -o eth1 -j MASQUERADE"
+	const opDown = "iptables -t nat -D POSTROUTING -o eth1 -j MASQUERADE"
+	up, down := EnsureSameTunnelDrop(opUp, opDown, true)
+	if !strings.HasSuffix(up, opUp) || strings.Count(up, "MASQUERADE") != 1 {
+		t.Fatalf("operator MASQUERADE rewritten: %s", up)
+	}
+	if !strings.HasSuffix(down, opDown) {
+		t.Fatalf("operator PostDown rewritten: %s", down)
+	}
+	if !strings.Contains(up, "iptables -I FORWARD -i %i -o %i -j DROP") || !strings.Contains(up, "ip6tables -I FORWARD -i %i -o %i -j DROP") {
+		t.Fatalf("DROP missing: %s", up)
+	}
+	againUp, againDown := EnsureSameTunnelDrop(up, down, false)
+	wantUp := "iptables -C FORWARD -i %i -o %i -j DROP 2>/dev/null || iptables -I FORWARD -i %i -o %i -j DROP; " + opUp
+	wantDown := "iptables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true; " + opDown
+	if againUp != wantUp || againDown != wantDown {
+		t.Fatalf("re-ensure:\n up   %s\n down %s", againUp, againDown)
+	}
+}
+
+func lastForwardInsertIsDrop(script, bin string) bool {
+	var inserts []string
+	for _, part := range strings.Split(script, "; ") {
+		inserted := part
+		if i := strings.Index(part, "|| "); i >= 0 {
+			inserted = part[i+3:]
+		}
+		if strings.HasPrefix(inserted, bin+" -I FORWARD") {
+			inserts = append(inserts, inserted)
+		}
+	}
+	return len(inserts) > 0 && strings.Contains(inserts[len(inserts)-1], "-i %i -o %i -j DROP")
 }
 
 func TestOverlaps(t *testing.T) {
