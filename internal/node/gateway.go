@@ -15,6 +15,7 @@ import (
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
 	"github.com/NetSepio/erebrus/internal/networkpolicy"
 	"github.com/NetSepio/erebrus/internal/pq"
+	"github.com/NetSepio/erebrus/internal/privdns"
 	"github.com/NetSepio/erebrus/internal/registrar"
 	"github.com/NetSepio/erebrus/internal/serviceagent"
 	"github.com/NetSepio/erebrus/internal/speedtest"
@@ -45,6 +46,20 @@ type GatewayBridge struct {
 	networkApplied bool
 	networkID      string
 	networkVersion int64
+	// onNetworkSnapshot receives the stored document after it validates.
+	// The DNS forwarder builds its private hook from that document.
+	onNetworkSnapshot func(stored string)
+}
+
+// appliedNetworkSnapshot is the stored sync_network document. Grants are
+// validated by networkpolicy. Name fields are kept so a forwarder can build
+// a privdns.Snapshot. Rules are not installed.
+type appliedNetworkSnapshot struct {
+	networkpolicy.Snapshot
+	DNSLabel  string            `json:"dns_label,omitempty"`
+	DNSSuffix string            `json:"dns_suffix,omitempty"`
+	Members   []privdns.Member  `json:"members,omitempty"`
+	Services  []privdns.Service `json:"services,omitempty"`
 }
 
 type usageCounters struct {
@@ -108,9 +123,21 @@ func (g *GatewayBridge) SetStatus(status string) {
 const DrainStateKey = "node_status"
 
 // NetworkGrantAppliedKey is the last sync_network snapshot that validated.
-// The version inside it is the applied version. A failed command does not
-// write this key.
+// The version inside it is the applied version. Name fields in that
+// document are kept. A failed command does not write this key.
 const NetworkGrantAppliedKey = "network_grant_applied"
+
+// SetAppliedNetworkHook is called with the stored snapshot after
+// sync_network validates. Nil is ignored. The DNS forwarder uses it to
+// set or clear its private-name hook.
+func (g *GatewayBridge) SetAppliedNetworkHook(fn func(stored string)) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.onNetworkSnapshot = fn
+	g.mu.Unlock()
+}
 
 // LoadStatus returns the stored online/draining state, online by default.
 func LoadStatus(ctx context.Context, st *store.Store) string {
@@ -345,16 +372,17 @@ func (g *GatewayBridge) AppliedNetworkVersion() (networkID string, version int64
 
 // acceptNetworkSnapshot validates args and records the snapshot version.
 // It does not change firewall scripts, so the same-tunnel DROP stays.
+// DNS names in the document are stored with the grants.
 func (g *GatewayBridge) acceptNetworkSnapshot(ctx context.Context, raw json.RawMessage) error {
 	if g == nil || g.svc == nil || g.svc.st == nil {
 		return fmt.Errorf("network grants cannot be recorded")
 	}
-	var snap networkpolicy.Snapshot
+	var snap appliedNetworkSnapshot
 	if len(strings.TrimSpace(string(raw))) == 0 || json.Unmarshal(raw, &snap) != nil {
 		return fmt.Errorf("invalid args")
 	}
 	snap.NetworkID = strings.TrimSpace(snap.NetworkID)
-	if _, err := networkpolicy.Rules(snap); err != nil {
+	if _, err := networkpolicy.Rules(snap.Snapshot); err != nil {
 		return err
 	}
 	encoded, err := json.Marshal(snap)
@@ -368,7 +396,11 @@ func (g *GatewayBridge) acceptNetworkSnapshot(ctx context.Context, raw json.RawM
 	g.networkID = snap.NetworkID
 	g.networkVersion = snap.Version
 	g.networkApplied = true
+	hook := g.onNetworkSnapshot
 	g.mu.Unlock()
+	if hook != nil {
+		hook(string(encoded))
+	}
 	return nil
 }
 

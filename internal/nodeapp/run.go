@@ -161,6 +161,7 @@ func Run(cfg *config.Config) error {
 
 	svcReg := &services.Registry{St: st}
 	tunnelDNS := dnspkg.DefaultListenAddr(cfg.WGIPv4Subnet, cfg.PrivateDNSAddr)
+	var dnsForwarder *dnspkg.Forwarder
 
 	fwClient := firewall.New(cfg, st)
 	setupShield := cfg.FirewallProvider == config.FirewallAdGuardHome && cfg.ShieldAdminPassword != ""
@@ -197,9 +198,20 @@ func Run(cfg *config.Config) error {
 			}()
 		}
 	} else if cfg.HasFirewallService() && cfg.SentinelLicensed {
-		fwd := dnspkg.ForwarderConfig{ListenAddr: tunnelDNS, Upstream: cfg.FirewallDNSAddr}
+		stored, err := st.GetSetting(ctx, node.NetworkGrantAppliedKey)
+		if err != nil {
+			slog.Warn("network snapshot unavailable; public DNS unchanged", "err", err)
+			stored = ""
+		}
+		// No stored snapshot leaves Private nil, so public DNS is unchanged.
+		fwd := dnspkg.ForwarderConfig{
+			ListenAddr: tunnelDNS,
+			Upstream:   cfg.FirewallDNSAddr,
+			Private:    dnspkg.PrivateFromSnapshot(stored),
+		}
+		dnsForwarder = dnspkg.NewForwarder(fwd)
 		go func() {
-			if err := dnspkg.NewForwarder(fwd).Start(ctx); err != nil {
+			if err := dnsForwarder.Start(ctx); err != nil {
 				slog.Warn("firewall DNS forwarder stopped", "err", err)
 			}
 		}()
@@ -250,6 +262,11 @@ func Run(cfg *config.Config) error {
 		bridge := node.NewGatewayBridge(svc, peerID, did, peerID, speedtestCache, agent, fwClient, dropService)
 		bridge.SetPQ(pqAdvertiser)
 		bridge.RestoreStatus(drainState)
+		if dnsForwarder != nil {
+			bridge.SetAppliedNetworkHook(func(stored string) {
+				dnsForwarder.SetPrivate(dnspkg.PrivateFromSnapshot(stored))
+			})
+		}
 		gw = &gatewayRuntime{cfg: cfg, st: st, peerID: peerID, did: did, bridge: bridge}
 		gw.setup = func(client *gatewayclient.Client) {
 			// Opt-in on-chain registry: the node signs a consent proof and the

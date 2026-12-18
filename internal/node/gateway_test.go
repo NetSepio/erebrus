@@ -15,6 +15,7 @@ import (
 	"github.com/NetSepio/erebrus/internal/firewall"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
 	"github.com/NetSepio/erebrus/internal/networkpolicy"
+	"github.com/NetSepio/erebrus/internal/privdns"
 	"github.com/NetSepio/erebrus/internal/stealth"
 	"github.com/NetSepio/erebrus/internal/store"
 	"github.com/NetSepio/erebrus/internal/wg"
@@ -113,6 +114,65 @@ func TestSyncNetworkRecordsVersionWithoutRemovingDrop(t *testing.T) {
 	}
 	if cfg.WGPostUp != dropUp {
 		t.Fatalf("rejected grant removed the DROP: %s", cfg.WGPostUp)
+	}
+}
+
+func TestSyncNetworkStoresPrivateNames(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "node.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const dropUp = "iptables -C FORWARD -i %i -o %i -j DROP 2>/dev/null || iptables -I FORWARD -i %i -o %i -j DROP"
+	cfg := &config.Config{WGPostUp: dropUp}
+	bridge := &GatewayBridge{svc: &Service{cfg: cfg, st: st}}
+	var storedHook string
+	bridge.SetAppliedNetworkHook(func(stored string) { storedHook = stored })
+
+	rejected := `{"network_id":"net-1","version":4,"dns_suffix":"lab.erebrus.internal","grants":[{"src":"100.96.4.2/32","dst":"0.0.0.0/0","protocol":"tcp","port":443}],"members":[{"dns_label":"laptop","tunnel_address":"100.96.4.2/32"}]}`
+	if res := bridge.HandleCommand(t.Context(), gatewayclient.Command{
+		Action: gatewayclient.ActionSyncNetwork, RequestID: "net", Args: json.RawMessage(rejected),
+	}); res.OK || storedHook != "" {
+		t.Fatalf("wildcard published names: %+v hook=%q", res, storedHook)
+	}
+
+	good := `{
+		"network_id":"net-1",
+		"version":4,
+		"dns_suffix":"lab.erebrus.internal",
+		"grants":[{"src":"100.96.4.2/32","dst":"100.96.4.5/32","protocol":"tcp","port":11434}],
+		"members":[{"dns_label":"laptop","tunnel_address":"100.96.4.2/32"}],
+		"services":[{"dns_label":"ollama","endpoint":"100.96.4.5:11434"}]
+	}`
+	if res := bridge.HandleCommand(t.Context(), gatewayclient.Command{
+		Action: gatewayclient.ActionSyncNetwork, RequestID: "net", Args: json.RawMessage(good),
+	}); !res.OK || res.Error != "" {
+		t.Fatalf("named snapshot not accepted: %+v", res)
+	}
+	if cfg.WGPostUp != dropUp {
+		t.Fatalf("names changed the DROP: %s", cfg.WGPostUp)
+	}
+	stored, err := st.GetSetting(t.Context(), NetworkGrantAppliedKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedHook != stored {
+		t.Fatalf("hook saw %q, stored %q", storedHook, stored)
+	}
+	var names privdns.Snapshot
+	if err := json.Unmarshal([]byte(stored), &names); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := names.Lookup("ollama.lab.erebrus.internal", "100.96.4.2/32")
+	if err != nil || addr != "100.96.4.5" {
+		t.Fatalf("stored names Lookup = %q, %v", addr, err)
+	}
+	var grants networkpolicy.Snapshot
+	if err := json.Unmarshal([]byte(stored), &grants); err != nil {
+		t.Fatal(err)
+	}
+	if grants.Version != 4 || len(grants.Grants) != 1 {
+		t.Fatalf("grants dropped: %+v", grants)
 	}
 }
 
