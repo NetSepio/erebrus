@@ -137,7 +137,8 @@ func TestApplyReplacesLegacyTemplateHooks(t *testing.T) {
 	if err := Apply(cfg, oracleHost()); err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.WGHooksDerived() || !strings.Contains(cfg.WGPostUp, "-I FORWARD") || !strings.Contains(cfg.WGPostUp, "-s 100.64.0.0/24 -o ens3") {
+	if !cfg.WGHooksDerived() || !strings.Contains(cfg.WGPostUp, "-I FORWARD") || !strings.Contains(cfg.WGPostUp, "-s 100.64.0.0/24 -o ens3") ||
+		!strings.Contains(cfg.WGPostUp, "-I FORWARD 1 -i %i -o %i -j EREBRUS-PEERS") {
 		t.Fatalf("legacy hooks not replaced: %s", cfg.WGPostUp)
 	}
 	if strings.Contains(cfg.WGPostDown, "-o eth0") {
@@ -157,8 +158,14 @@ func TestApplyKeepsCustomHooksAndWarnsWithoutMasquerade(t *testing.T) {
 	if err := Apply(cfg, oracleHost()); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.WGPostUp != "iptables -A FORWARD -i %i -j ACCEPT" || cfg.WGHooksDerived() {
-		t.Fatalf("custom hook replaced: %s", cfg.WGPostUp)
+	const opUp = "iptables -A FORWARD -i %i -j ACCEPT"
+	const opDown = "iptables -D FORWARD -i %i -j ACCEPT"
+	// A leftover same-tunnel DROP is deleted first. The operator's command
+	// stays, and the member chain follows it.
+	del := "iptables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true"
+	if !strings.HasPrefix(cfg.WGPostUp, del+"; "+opUp+"; ") || !strings.HasSuffix(cfg.WGPostUp, "iptables -I FORWARD 1 -i %i -o %i -j EREBRUS-PEERS") ||
+		!strings.HasSuffix(cfg.WGPostDown, "; "+opDown) || !strings.Contains(cfg.WGPostDown, "iptables -X EREBRUS-PEERS") || cfg.WGHooksDerived() {
+		t.Fatalf("custom hook replaced:\n up   %s\n down %s", cfg.WGPostUp, cfg.WGPostDown)
 	}
 	if !hasWarning(cfg, "no MASQUERADE rule for the tunnel subnet") {
 		t.Fatalf("no warning: %v", cfg.Mode.Warnings)
@@ -268,6 +275,23 @@ func TestEgressCheck(t *testing.T) {
 	}
 	if last, ok := c.Last(); !ok || !last.OK || last.CheckedAt.IsZero() {
 		t.Fatalf("last result = %+v", last)
+	}
+}
+
+func TestEgressCheckRequiresMemberChainJump(t *testing.T) {
+	cfg := loadConfig(t, map[string]string{"WG_IPv4_SUBNET": "100.64.0.1/24"})
+	sys := oracleHost()
+	if err := Apply(cfg, sys); err != nil {
+		t.Fatal(err)
+	}
+	c := NewChecker(cfg, sys, func() bool { return true })
+	c.SetTargets([]string{"192.0.2.1:443"})
+	if res := c.Check(t.Context()); !res.OK {
+		t.Fatalf("healthy node failed: %+v", res)
+	}
+	sys.missing = map[string]bool{"-C FORWARD -i wg0 -o wg0 -j EREBRUS-PEERS": true}
+	if res := c.Check(t.Context()); res.OK || !strings.Contains(res.Detail, "EREBRUS-PEERS") {
+		t.Fatalf("missing jump not reported: %+v", res)
 	}
 }
 

@@ -20,6 +20,9 @@ type Config struct {
 	ListenAddr string // e.g. "10.66.0.1:53"
 	Upstream   string // e.g. "1.1.1.1:53"
 	QueryLogs  bool
+	// Private, when set, answers erebrus.internal names before the registry
+	// and the upstream are consulted.
+	Private *PrivateNames
 }
 
 // Server resolves <name>.<domain> from the registry and forwards other queries.
@@ -51,6 +54,9 @@ func (s *Server) Start(ctx context.Context) error {
 }
 
 func (s *Server) handle(w dns.ResponseWriter, r *dns.Msg) {
+	if s.cfg.Private.Answer(w, r) {
+		return
+	}
 	m := new(dns.Msg)
 	m.SetReply(r)
 	m.Authoritative = true

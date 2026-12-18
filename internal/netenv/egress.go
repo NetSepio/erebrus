@@ -170,7 +170,14 @@ func (c *Checker) evaluate(ctx context.Context) EgressResult {
 		if c.cfg.WGIPv6Subnet != "" {
 			v6, _ = netcidr.ParseIPv6Subnet(c.cfg.WGIPv6Subnet)
 		}
-		for _, r := range netcidr.NATRules(v4, v6, c.cfg.WGInterface, c.cfg.WGNATIface) {
+		// The jump to the member chain is checked too: without it members
+		// of this node could reach each other unfiltered.
+		rules := netcidr.NATRules(v4, v6, c.cfg.WGInterface, c.cfg.WGNATIface)
+		rules = append(rules, netcidr.PeerChainJump(false, c.cfg.WGInterface))
+		if v6 != nil {
+			rules = append(rules, netcidr.PeerChainJump(true, c.cfg.WGInterface))
+		}
+		for _, r := range rules {
 			ok, err := c.sys.RuleExists(r)
 			if err != nil {
 				return EgressResult{Detail: "cannot check firewall rules: " + err.Error()}

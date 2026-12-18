@@ -6,7 +6,13 @@
 // ws-protocol.md first, then both repos.
 package gatewayclient
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+	"time"
+
+	"github.com/NetSepio/erebrus/internal/netcidr"
+)
 
 // Message types.
 const (
@@ -31,6 +37,14 @@ const (
 	ActionRestartFirewall          = "restart_firewall"
 	ActionResetFirewallCredentials = "reset_firewall_credentials"
 	ActionSetFirewallCredentials   = "set_firewall_credentials"
+	// ActionSyncNetwork carries one private network's versioned snapshot.
+	// The node installs its grants and answers with network_id and, on
+	// success, applied_version.
+	ActionSyncNetwork = "sync_network"
+	// ActionSyncAccessMode carries the same object as
+	// hello_ack.authoritative_access_mode. The gateway sends it when the
+	// statement changes and as a periodic refresh.
+	ActionSyncAccessMode = "sync_access_mode"
 )
 
 // Envelope wraps every WebSocket frame: {"type": "...", "data": {...}}.
@@ -65,6 +79,9 @@ type Capabilities struct {
 	// Services carries vpn: active | degraded | down (v2.1, I6). The
 	// top-level services map carries the same value for older gateways.
 	Services map[string]string `json:"services,omitempty"`
+	// NetworkSync is true on a node that applies sync_network and
+	// sync_access_mode. The gateway sends neither to a node without it.
+	NetworkSync bool `json:"network_sync,omitempty"`
 }
 
 // DropCapability advertises stable Drop feature flags.
@@ -122,14 +139,47 @@ type Hello struct {
 	Services          map[string]string `json:"services,omitempty"`
 }
 
+// AuthoritativeAccessMode is the gateway's same-tunnel forwarding decision.
+// A missing object denies. The node does not substitute its own EREBRUS_ACCESS.
+type AuthoritativeAccessMode struct {
+	Mode       string `json:"mode,omitempty"`
+	Forwarding string `json:"forwarding,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	AsOf       string `json:"as_of,omitempty"`
+	FreshUntil string `json:"fresh_until,omitempty"`
+}
+
 // HelloAck is the gateway's response to hello. The v2.1 fields (I4) are the
 // address the gateway saw the node connect from and its GeoIP location;
-// each is omitted when empty.
+// each is omitted when empty. authoritative_access_mode is the gateway's
+// same-tunnel forwarding decision; a missing object denies.
 type HelloAck struct {
-	HeartbeatIntervalSec int    `json:"heartbeat_interval_sec"`
-	ObservedIP           string `json:"observed_ip,omitempty"`
-	Country              string `json:"country,omitempty"`
-	City                 string `json:"city,omitempty"`
+	HeartbeatIntervalSec    int                      `json:"heartbeat_interval_sec"`
+	ObservedIP              string                   `json:"observed_ip,omitempty"`
+	Country                 string                   `json:"country,omitempty"`
+	City                    string                   `json:"city,omitempty"`
+	AuthoritativeAccessMode *AuthoritativeAccessMode `json:"authoritative_access_mode,omitempty"`
+}
+
+// PeerForwarding converts the gateway object. A missing object is reason
+// "missing", which denies same-tunnel forwarding.
+func (a HelloAck) PeerForwarding() netcidr.PeerForwarding {
+	return a.AuthoritativeAccessMode.PeerForwarding()
+}
+
+// PeerForwarding converts the gateway object. A nil object is reason
+// "missing", and a fresh_until that does not parse is left zero; both deny.
+func (m *AuthoritativeAccessMode) PeerForwarding() netcidr.PeerForwarding {
+	if m == nil {
+		return netcidr.PeerForwarding{Reason: "missing"}
+	}
+	p := netcidr.PeerForwarding{Mode: m.Mode, Forwarding: m.Forwarding, Reason: m.Reason}
+	if raw := strings.TrimSpace(m.FreshUntil); raw != "" {
+		if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+			p.FreshUntil = ts
+		}
+	}
+	return p
 }
 
 // ProbeResult is gateway → node, v2.1 (I5): the result of the gateway's
@@ -217,9 +267,13 @@ type Command struct {
 // CommandResult is node → gateway.
 type CommandResult struct {
 	PolicyVersion *int64 `json:"policy_version,omitempty"`
-	RequestID     string `json:"request_id"`
-	OK            bool   `json:"ok"`
-	Error         string `json:"error"`
+	// NetworkID and AppliedVersion answer sync_network. NetworkID is set
+	// whenever the snapshot named one; AppliedVersion only on success.
+	NetworkID      string `json:"network_id,omitempty"`
+	AppliedVersion *int64 `json:"applied_version,omitempty"`
+	RequestID      string `json:"request_id"`
+	OK             bool   `json:"ok"`
+	Error          string `json:"error"`
 }
 
 func wrap(msgType string, payload any) ([]byte, error) {

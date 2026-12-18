@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/NetSepio/erebrus/internal/netcidr"
 	"github.com/gorilla/websocket"
 )
 
@@ -64,8 +65,13 @@ type Client struct {
 	onReconnect      func()
 	onHelloAck       func(HelloAck)
 	onProbeResult    func(ProbeResult)
-	refreshToken     func(context.Context) (string, error)
-	connected        atomic.Bool
+	// peerForward is the last authoritative_access_mode, kept for callers
+	// of PeerForwarding. The hello_ack handler is what applies it; a
+	// missing value denies same-tunnel forwarding.
+	peerForward    netcidr.PeerForwarding
+	peerForwardSet bool
+	refreshToken   func(context.Context) (string, error)
+	connected      atomic.Bool
 	// acked is set when the current session receives hello_ack; Run then
 	// starts the next reconnect from the shortest backoff.
 	acked    atomic.Bool
@@ -106,6 +112,17 @@ func (c *Client) SetOnReconnect(fn func()) { c.onReconnect = fn }
 // SetHelloAckHandler receives every hello_ack, including the v2.1 observed
 // address and location (I4).
 func (c *Client) SetHelloAckHandler(fn func(HelloAck)) { c.onHelloAck = fn }
+
+// PeerForwarding returns the last authoritative_access_mode. Before any
+// hello_ack, and when the object is missing, the reason is "missing".
+func (c *Client) PeerForwarding() netcidr.PeerForwarding {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.peerForwardSet {
+		return netcidr.PeerForwarding{Reason: "missing"}
+	}
+	return c.peerForward
+}
 
 // SetProbeResultHandler receives the gateway's traffic-probe results (I5).
 func (c *Client) SetProbeResultHandler(fn func(ProbeResult)) { c.onProbeResult = fn }
@@ -366,11 +383,15 @@ func (c *Client) handleFrame(ctx context.Context, ws *websocket.Conn, raw []byte
 		if err := json.Unmarshal(env.Data, &ack); err != nil {
 			return err
 		}
+		c.mu.Lock()
+		c.peerForward = ack.PeerForwarding()
+		c.peerForwardSet = true
+		if ack.HeartbeatIntervalSec > 0 {
+			c.heartbeatSec = ack.HeartbeatIntervalSec
+		}
+		c.mu.Unlock()
 		if ack.HeartbeatIntervalSec > 0 {
 			interval := time.Duration(ack.HeartbeatIntervalSec) * time.Second
-			c.mu.Lock()
-			c.heartbeatSec = ack.HeartbeatIntervalSec
-			c.mu.Unlock()
 			select {
 			case c.heartbeatUpdates <- interval:
 			default:

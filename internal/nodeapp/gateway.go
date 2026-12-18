@@ -13,6 +13,7 @@ import (
 	"github.com/NetSepio/erebrus/internal/config"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
 	"github.com/NetSepio/erebrus/internal/node"
+	"github.com/NetSepio/erebrus/internal/peerpolicy"
 	"github.com/NetSepio/erebrus/internal/store"
 )
 
@@ -44,6 +45,9 @@ type gatewayRuntime struct {
 	mu         sync.RWMutex
 	client     *gatewayclient.Client
 	probe      *probeStatus
+	// policy applies the gateway's same-tunnel statement to the running
+	// interface. Nil leaves members isolated.
+	policy *peerpolicy.Manager
 }
 
 // probeStatus is the last traffic-probe result shown under probe in
@@ -118,6 +122,7 @@ func (g *gatewayRuntime) Run(ctx context.Context) {
 	client := gatewayclient.New(g.cfg.GatewayURL, nodeID, nodeToken, g.bridge, g.bridge, g.bridge.Status)
 	client.SetTokenRefresher(g.refreshToken)
 	client.SetHelloAckHandler(func(ack gatewayclient.HelloAck) {
+		g.noteAuthoritativeAccess(ctx, ack)
 		g.checkObservedIP(ctx, "hello_ack", ack.ObservedIP)
 	})
 	client.SetProbeResultHandler(g.onProbeResult)
@@ -228,6 +233,18 @@ func (g *gatewayRuntime) refreshToken(ctx context.Context) (string, error) {
 		slog.Warn("persist refreshed gateway token failed", "err", err)
 	}
 	return tok, nil
+}
+
+// noteAuthoritativeAccess hands the gateway's same-tunnel statement to the
+// policy, which stores it and applies it to the running interface. A
+// hello_ack without the object, as an older gateway sends, isolates members.
+func (g *gatewayRuntime) noteAuthoritativeAccess(ctx context.Context, ack gatewayclient.HelloAck) {
+	if g.policy == nil {
+		return
+	}
+	if err := g.policy.SetDecision(ctx, ack.PeerForwarding()); err != nil {
+		slog.Warn("apply the gateway's member policy failed; the previous rules stay in place", "err", err)
+	}
 }
 
 // checkObservedIP compares the address the gateway saw (I4) with the one the

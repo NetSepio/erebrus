@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
 	droppkg "github.com/NetSepio/erebrus/internal/drop"
 	"github.com/NetSepio/erebrus/internal/firewall"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
+	"github.com/NetSepio/erebrus/internal/netcidr"
 	"github.com/NetSepio/erebrus/internal/pq"
 	"github.com/NetSepio/erebrus/internal/registrar"
 	"github.com/NetSepio/erebrus/internal/serviceagent"
@@ -37,6 +39,16 @@ type GatewayBridge struct {
 	status string
 
 	lastUsage map[string]usageCounters
+
+	// policy applies the gateway's same-tunnel statement and private
+	// network snapshots. Nil refuses both commands.
+	policy PeerPolicy
+}
+
+// PeerPolicy is the part of internal/peerpolicy the bridge drives.
+type PeerPolicy interface {
+	SetDecision(ctx context.Context, p netcidr.PeerForwarding) error
+	SyncNetwork(ctx context.Context, raw json.RawMessage) (networkID string, version int64, err error)
 }
 
 type usageCounters struct {
@@ -99,6 +111,10 @@ func (g *GatewayBridge) SetStatus(status string) {
 // DrainStateKey is the node_settings key holding online/draining.
 const DrainStateKey = "node_status"
 
+// SetPeerPolicy sets the handler for sync_network and sync_access_mode.
+// With one set, hello advertises capabilities.network_sync.
+func (g *GatewayBridge) SetPeerPolicy(p PeerPolicy) { g.policy = p }
+
 // LoadStatus returns the stored online/draining state, online by default.
 func LoadStatus(ctx context.Context, st *store.Store) string {
 	v, err := st.GetSetting(ctx, DrainStateKey)
@@ -158,10 +174,11 @@ func (g *GatewayBridge) BuildHello(_ string) gatewayclient.Hello {
 			IP:     cfg.WGEndpointHost,
 		},
 		Capabilities: gatewayclient.Capabilities{
-			AccessMode: cfg.Mode.GatewayAccessMode(),
-			Drop:       g.dropCapability(),
-			PQ:         g.pqCapability(),
-			Services:   map[string]string{"vpn": services["vpn"]},
+			AccessMode:  cfg.Mode.GatewayAccessMode(),
+			Drop:        g.dropCapability(),
+			PQ:          g.pqCapability(),
+			Services:    map[string]string{"vpn": services["vpn"]},
+			NetworkSync: g.policy != nil,
 		},
 		Endpoints:         eps,
 		DeploymentProfile: cfg.ErebrusProfile,
@@ -411,6 +428,36 @@ func (g *GatewayBridge) HandleCommand(ctx context.Context, cmd gatewayclient.Com
 			return res
 		}
 		if err := g.fw.SetAdminPassword(ctx, args.AdminUser, args.AdminPassword); err != nil {
+			res.OK = false
+			res.Error = err.Error()
+		}
+	case gatewayclient.ActionSyncNetwork:
+		if g.policy == nil {
+			res.OK = false
+			res.Error = "network sync is not available"
+			return res
+		}
+		networkID, version, err := g.policy.SyncNetwork(ctx, cmd.Args)
+		res.NetworkID = networkID
+		if err != nil {
+			res.OK = false
+			res.Error = err.Error()
+			return res
+		}
+		res.AppliedVersion = &version
+	case gatewayclient.ActionSyncAccessMode:
+		if g.policy == nil {
+			res.OK = false
+			res.Error = "network sync is not available"
+			return res
+		}
+		var mode gatewayclient.AuthoritativeAccessMode
+		if len(strings.TrimSpace(string(cmd.Args))) == 0 || json.Unmarshal(cmd.Args, &mode) != nil {
+			res.OK = false
+			res.Error = "invalid args"
+			return res
+		}
+		if err := g.policy.SetDecision(ctx, mode.PeerForwarding()); err != nil {
 			res.OK = false
 			res.Error = err.Error()
 		}

@@ -2,6 +2,18 @@
 
 Dates are the day the work landed on `main`.
 
+## Unreleased — peer isolation and mesh relay
+
+Same-tunnel traffic stays closed. Clients on one node do not reach each other unless an operator sets a fresh legacy decision, and only on a private node. A node with no statement isolates, which is what a gateway that has not been upgraded sends. The statement is applied to the running interface when it arrives, and again after a restart while it is still fresh.
+
+Client-to-client traffic uses the `EREBRUS-PEERS` chain. The jump is first in `FORWARD`. With a custom `WG_POST_UP`, the operator's commands run first and the chain is set up after them. A bare same-tunnel `DROP` left by an earlier build is removed before those commands, because it would sit under the jump and keep an open node closed.
+
+Network grants install one allow rule each and drop everything else. Removing a grant cuts its open connections. The node acknowledges a snapshot with `network_id` and `applied_version`, and refuses an older version, a snapshot for another node, and an address outside its tunnel subnet.
+
+Only names under `erebrus.internal` are answered on the node. A member resolves its own names and names it has a grant for. Every other name in that zone gets the same "no such name" answer, including a malformed one, and is not forwarded. Other names, including `www.localbitcoins.com`, resolve as before.
+
+Mesh relay stays off unless `EREBRUS_MESH_RELAY` is exactly `1` and mesh admission is enabled. A client hello cannot turn admission on. Leave `EREBRUS_MESH_RELAY` unset. No new environment variable is required. Deploy the gateway before this node image.
+
 ## Unreleased — two-setting nodes and trust-boundary fixes
 
 A node now needs only `MNEMONIC` and `EREBRUS_NODE_REGISTRATION_TOKEN`. It asks the gateway for its public address and location, picks the NAT uplink from the default route, sizes a tunnel subnet that does not overlap the host's routes, and logs each derived value with its source. `/api/v2/status` lists them under `derived`.

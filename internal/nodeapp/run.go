@@ -85,7 +85,9 @@ func Run(cfg *config.Config) error {
 
 	// The uplink, IPv6, tunnel subnet and NAT rules come from the host's
 	// routes (ND-18). A tunnel subnet that clashes with a host route stops
-	// startup here.
+	// startup here. The hooks always bring the interface up with members
+	// isolated from each other; the peer policy below opens what the
+	// gateway allows once the interface is up.
 	hostNet := netenv.Host()
 	if err := netenv.Apply(cfg, hostNet); err != nil {
 		return fmt.Errorf("network setup: %w", err)
@@ -111,7 +113,21 @@ func Run(cfg *config.Config) error {
 	}
 	wgm := wg.New(cfg, st, wg.NewController())
 	egress := netenv.NewChecker(cfg, hostNet, wgm.Up)
-	wgm.SetOnUp(egress.Kick)
+	// Member-to-member traffic: the gateway's stored statement and the
+	// stored private networks are applied each time the interface comes up,
+	// and again whenever the gateway changes them.
+	policy, err := newPeerPolicy(cfg, st, peerID, wgm.Up)
+	if err != nil {
+		return fmt.Errorf("member policy: %w", err)
+	}
+	policy.Load(ctx)
+	wgm.SetOnUp(func() {
+		if err := policy.Reconcile(ctx, true); err != nil {
+			slog.Warn("apply member policy failed; members stay isolated until it succeeds", "err", err)
+		}
+		egress.Kick()
+	})
+	go policy.Run(ctx)
 	wgm.SetQuarantineHook(func(n int) { metrics.PeersQuarantined.Add(float64(n)) })
 	// A failed bring-up is retried in the background (ND-01); readiness,
 	// /healthz and services.vpn follow the live state.
@@ -156,6 +172,9 @@ func Run(cfg *config.Config) error {
 
 	svcReg := &services.Registry{St: st}
 	tunnelDNS := dnspkg.DefaultListenAddr(cfg.WGIPv4Subnet, cfg.PrivateDNSAddr)
+	// Names under erebrus.internal, for whichever tunnel DNS server runs.
+	privateNames := &dnspkg.PrivateNames{}
+	policy.SetNamesHook(privateNames.Set)
 
 	fwClient := firewall.New(cfg, st)
 	setupShield := cfg.FirewallProvider == config.FirewallAdGuardHome && cfg.ShieldAdminPassword != ""
@@ -180,7 +199,7 @@ func Run(cfg *config.Config) error {
 		}
 		dnsCfg := dnspkg.Config{
 			Enabled: true, Domain: cfg.PrivateDNSDomain, ListenAddr: tunnelDNS,
-			Upstream: upstream, QueryLogs: cfg.DNSQueryLogs,
+			Upstream: upstream, QueryLogs: cfg.DNSQueryLogs, Private: privateNames,
 		}
 		if err := dnsCfg.Validate(); err != nil {
 			slog.Warn("private DNS disabled", "err", err)
@@ -192,9 +211,14 @@ func Run(cfg *config.Config) error {
 			}()
 		}
 	} else if cfg.HasFirewallService() && cfg.SentinelLicensed {
-		fwd := dnspkg.ForwarderConfig{ListenAddr: tunnelDNS, Upstream: cfg.FirewallDNSAddr}
+		fwd := dnspkg.ForwarderConfig{
+			ListenAddr: tunnelDNS,
+			Upstream:   cfg.FirewallDNSAddr,
+			Private:    privateNames,
+		}
+		dnsForwarder := dnspkg.NewForwarder(fwd)
 		go func() {
-			if err := dnspkg.NewForwarder(fwd).Start(ctx); err != nil {
+			if err := dnsForwarder.Start(ctx); err != nil {
 				slog.Warn("firewall DNS forwarder stopped", "err", err)
 			}
 		}()
@@ -245,7 +269,8 @@ func Run(cfg *config.Config) error {
 		bridge := node.NewGatewayBridge(svc, peerID, did, peerID, speedtestCache, agent, fwClient, dropService)
 		bridge.SetPQ(pqAdvertiser)
 		bridge.RestoreStatus(drainState)
-		gw = &gatewayRuntime{cfg: cfg, st: st, peerID: peerID, did: did, bridge: bridge}
+		bridge.SetPeerPolicy(policy)
+		gw = &gatewayRuntime{cfg: cfg, st: st, peerID: peerID, did: did, bridge: bridge, policy: policy}
 		gw.setup = func(client *gatewayclient.Client) {
 			// Opt-in on-chain registry: the node signs a consent proof and the
 			// gateway submits and pays for the write. A node that is off, or

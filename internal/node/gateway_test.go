@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/NetSepio/erebrus/internal/config"
 	"github.com/NetSepio/erebrus/internal/firewall"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
+	"github.com/NetSepio/erebrus/internal/netcidr"
 	"github.com/NetSepio/erebrus/internal/stealth"
 	"github.com/NetSepio/erebrus/internal/store"
 	"github.com/NetSepio/erebrus/internal/wg"
@@ -44,6 +47,101 @@ func TestSyncFirewallCommandReportsAppliedVersion(t *testing.T) {
 		if res.RequestID != "req" || res.OK != tc.ok || string(fields["policy_version"]) != tc.version {
 			t.Errorf("args %s produced %s", tc.args, raw)
 		}
+	}
+}
+
+// fakePeerPolicy records what the bridge hands to the policy.
+type fakePeerPolicy struct {
+	decisions []netcidr.PeerForwarding
+	synced    []string
+	err       error
+}
+
+func (f *fakePeerPolicy) SetDecision(_ context.Context, p netcidr.PeerForwarding) error {
+	f.decisions = append(f.decisions, p)
+	return f.err
+}
+
+func (f *fakePeerPolicy) SyncNetwork(_ context.Context, raw json.RawMessage) (string, int64, error) {
+	f.synced = append(f.synced, string(raw))
+	if f.err != nil {
+		return "net-1", 0, f.err
+	}
+	return "net-1", 7, nil
+}
+
+// The gateway records a network as applied only when the reply carries
+// network_id and applied_version, so both must be on the wire.
+func TestSyncNetworkCommandReportsAppliedVersion(t *testing.T) {
+	policy := &fakePeerPolicy{}
+	bridge := &GatewayBridge{}
+	bridge.SetPeerPolicy(policy)
+	run := func() map[string]json.RawMessage {
+		t.Helper()
+		res := bridge.HandleCommand(t.Context(), gatewayclient.Command{
+			Action: gatewayclient.ActionSyncNetwork, RequestID: "net", Args: json.RawMessage(`{"network_id":"net-1","version":7}`),
+		})
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		return fields
+	}
+
+	ok := run()
+	if string(ok["ok"]) != "true" || string(ok["network_id"]) != `"net-1"` || string(ok["applied_version"]) != "7" || string(ok["request_id"]) != `"net"` {
+		t.Fatalf("success reply = %v", ok)
+	}
+	if len(policy.synced) != 1 || policy.synced[0] != `{"network_id":"net-1","version":7}` {
+		t.Fatalf("policy saw %v", policy.synced)
+	}
+
+	policy.err = errors.New("network snapshot: version must be greater than 0")
+	failed := run()
+	if string(failed["ok"]) != "false" || string(failed["network_id"]) != `"net-1"` || failed["applied_version"] != nil ||
+		!strings.Contains(string(failed["error"]), "version must be greater") {
+		t.Fatalf("failure reply = %v", failed)
+	}
+
+	without := &GatewayBridge{}
+	if res := without.HandleCommand(t.Context(), gatewayclient.Command{Action: gatewayclient.ActionSyncNetwork, RequestID: "net", Args: json.RawMessage(`{}`)}); res.OK || res.AppliedVersion != nil {
+		t.Fatalf("bridge without a policy accepted sync_network: %+v", res)
+	}
+}
+
+func TestSyncAccessModeCommandReachesPolicy(t *testing.T) {
+	policy := &fakePeerPolicy{}
+	bridge := &GatewayBridge{}
+	bridge.SetPeerPolicy(policy)
+	fresh := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
+	args := `{"mode":"private","forwarding":"legacy","reason":"ok","as_of":"2026-12-18T12:00:00Z","fresh_until":"` + fresh.Format(time.RFC3339) + `"}`
+	res := bridge.HandleCommand(t.Context(), gatewayclient.Command{Action: gatewayclient.ActionSyncAccessMode, RequestID: "mode", Args: json.RawMessage(args)})
+	if !res.OK || res.Error != "" || res.RequestID != "mode" {
+		t.Fatalf("reply = %+v", res)
+	}
+	if len(policy.decisions) != 1 {
+		t.Fatalf("decisions = %v", policy.decisions)
+	}
+	got := policy.decisions[0]
+	if got.Mode != "private" || got.Forwarding != "legacy" || got.Reason != "ok" || !got.FreshUntil.Equal(fresh) {
+		t.Fatalf("decision = %+v", got)
+	}
+
+	for _, bad := range []string{``, `{`, `"legacy"`} {
+		res := bridge.HandleCommand(t.Context(), gatewayclient.Command{Action: gatewayclient.ActionSyncAccessMode, RequestID: "mode", Args: json.RawMessage(bad)})
+		if res.OK {
+			t.Errorf("args %q accepted", bad)
+		}
+	}
+	if len(policy.decisions) != 1 {
+		t.Fatalf("bad args reached the policy: %v", policy.decisions)
+	}
+	if res := (&GatewayBridge{}).HandleCommand(t.Context(), gatewayclient.Command{Action: gatewayclient.ActionSyncAccessMode, Args: json.RawMessage(args)}); res.OK {
+		t.Fatal("bridge without a policy accepted sync_access_mode")
 	}
 }
 
