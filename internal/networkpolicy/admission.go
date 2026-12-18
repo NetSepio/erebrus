@@ -121,6 +121,9 @@ func ValidateAdmissionSnapshot(s AdmissionSnapshot, now int64) error {
 		if strings.ContainsAny(g.MemberID, "\r\n") || strings.ContainsAny(g.Scope, "\r\n") {
 			return errors.New("admission snapshot: grant field contains a newline")
 		}
+		if err := rejectMeshScope(g.Scope); err != nil {
+			return err
+		}
 		if len(g.PeerPublicKey) != ed25519.PublicKeySize {
 			return errors.New("admission snapshot: peer public key must be 32 bytes")
 		}
@@ -141,6 +144,15 @@ func ValidateAdmissionSnapshot(s AdmissionSnapshot, now int64) error {
 		if !ed25519.Verify(pub, []byte(msg), g.Signature) {
 			return errors.New("admission snapshot: grant signature does not verify")
 		}
+	}
+	return nil
+}
+
+// rejectMeshScope matches the VPN client. An empty scope, "*", or any scope
+// that contains 0.0.0.0/0 is refused before the signature is checked.
+func rejectMeshScope(scope string) error {
+	if strings.TrimSpace(scope) == "" || scope == "*" || strings.Contains(scope, "0.0.0.0/0") {
+		return errors.New("admission snapshot: scope is not allowed")
 	}
 	return nil
 }

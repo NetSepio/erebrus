@@ -98,6 +98,9 @@ func TestInstallAdmissionSnapshotRejects(t *testing.T) {
 		{name: "inner private key", alter: func(s *AdmissionSnapshot) { s.Grants[0].PrivateKey = []byte{1} }, want: "inner private key"},
 		{name: "expires now", alter: func(s *AdmissionSnapshot) { s.Grants[0].ExpiryUnix = now }, want: "expired"},
 		{name: "expired", alter: func(s *AdmissionSnapshot) { s.Grants[0].ExpiryUnix = now - 1 }, want: "expired"},
+		{name: "empty scope", alter: func(s *AdmissionSnapshot) { s.Grants[0].Scope = " " }, want: "scope"},
+		{name: "star scope", alter: func(s *AdmissionSnapshot) { s.Grants[0].Scope = "*" }, want: "scope"},
+		{name: "default route", alter: func(s *AdmissionSnapshot) { s.Grants[0].Scope = "10.0.0.0/8,0.0.0.0/0" }, want: "scope"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
