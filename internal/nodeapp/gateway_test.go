@@ -181,18 +181,18 @@ func TestHelloAckAccessStoredDoesNotOpenForwarding(t *testing.T) {
 	if got := g.peerForwarding(); got.Reason != "missing" || !netcidr.IsolationEnabled(got, time.Now()) {
 		t.Fatalf("before hello_ack = %+v", got)
 	}
-	g.noteAuthoritativeAccess(gatewayclient.HelloAck{})
+	g.noteAuthoritativeAccess(t.Context(), gatewayclient.HelloAck{})
 	if got := g.peerForwarding(); got.Reason != "missing" || !netcidr.IsolationEnabled(got, time.Now()) {
 		t.Fatalf("missing object = %+v", got)
 	}
-	g.noteAuthoritativeAccess(gatewayclient.HelloAck{AuthoritativeAccessMode: &gatewayclient.AuthoritativeAccessMode{
+	g.noteAuthoritativeAccess(t.Context(), gatewayclient.HelloAck{AuthoritativeAccessMode: &gatewayclient.AuthoritativeAccessMode{
 		Mode: "public", Forwarding: "legacy", Reason: "ok", FreshUntil: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 	}})
 	if !netcidr.IsolationEnabled(g.peerForwarding(), time.Now()) {
 		t.Fatal("public authoritative mode opened forwarding")
 	}
 	fresh := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
-	g.noteAuthoritativeAccess(gatewayclient.HelloAck{AuthoritativeAccessMode: &gatewayclient.AuthoritativeAccessMode{
+	g.noteAuthoritativeAccess(t.Context(), gatewayclient.HelloAck{AuthoritativeAccessMode: &gatewayclient.AuthoritativeAccessMode{
 		Mode: "private", Forwarding: "legacy", Reason: "ok", FreshUntil: fresh,
 	}})
 	if netcidr.IsolationEnabled(g.peerForwarding(), time.Now()) {

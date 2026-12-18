@@ -45,9 +45,9 @@ type gatewayRuntime struct {
 	mu         sync.RWMutex
 	client     *gatewayclient.Client
 	probe      *probeStatus
-	// peerForward is the last hello_ack decision. It is not applied to the
-	// interface: boot hooks stay isolated until a fresh legacy allow is
-	// loaded into them, and this path does not do that.
+	// peerForward is the last hello_ack decision. A running interface is not
+	// changed here. The decision is stored and applied the next time the
+	// tunnel starts.
 	peerForward atomic.Value // netcidr.PeerForwarding
 }
 
@@ -123,7 +123,7 @@ func (g *gatewayRuntime) Run(ctx context.Context) {
 	client := gatewayclient.New(g.cfg.GatewayURL, nodeID, nodeToken, g.bridge, g.bridge, g.bridge.Status)
 	client.SetTokenRefresher(g.refreshToken)
 	client.SetHelloAckHandler(func(ack gatewayclient.HelloAck) {
-		g.noteAuthoritativeAccess(ack)
+		g.noteAuthoritativeAccess(ctx, ack)
 		g.checkObservedIP(ctx, "hello_ack", ack.ObservedIP)
 	})
 	client.SetProbeResultHandler(g.onProbeResult)
@@ -236,10 +236,13 @@ func (g *gatewayRuntime) refreshToken(ctx context.Context) (string, error) {
 	return tok, nil
 }
 
-// noteAuthoritativeAccess stores the gateway decision. It does not change
-// PostUp or remove the same-tunnel DROP.
-func (g *gatewayRuntime) noteAuthoritativeAccess(ack gatewayclient.HelloAck) {
-	g.peerForward.Store(ack.PeerForwarding())
+// noteAuthoritativeAccess stores the gateway decision in memory and in
+// node_settings. It does not change PostUp or remove the same-tunnel DROP
+// on a running interface.
+func (g *gatewayRuntime) noteAuthoritativeAccess(ctx context.Context, ack gatewayclient.HelloAck) {
+	p := ack.PeerForwarding()
+	g.peerForward.Store(p)
+	g.persistPeerForwarding(ctx, p)
 }
 
 // peerForwarding returns the stored decision. No hello_ack yet is missing,

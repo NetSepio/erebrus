@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NetSepio/erebrus/internal/config"
 	"github.com/NetSepio/erebrus/internal/netcidr"
@@ -273,6 +274,34 @@ func TestEgressCheck(t *testing.T) {
 	}
 	if last, ok := c.Last(); !ok || !last.OK || last.CheckedAt.IsZero() {
 		t.Fatalf("last result = %+v", last)
+	}
+}
+
+func TestEgressCheckRequiresDropOnlyWhenInstalled(t *testing.T) {
+	cfg := loadConfig(t, map[string]string{"WG_IPv4_SUBNET": "100.64.0.1/24"})
+	sys := oracleHost()
+	if err := Apply(cfg, sys); err != nil {
+		t.Fatal(err)
+	}
+	sys.missing = map[string]bool{"-C FORWARD -i wg0 -o wg0 -j DROP": true}
+	c := NewChecker(cfg, sys, func() bool { return true })
+	c.SetTargets([]string{"192.0.2.1:443"})
+	if res := c.Check(t.Context()); res.OK || !strings.Contains(res.Detail, "DROP") {
+		t.Fatalf("derived DROP not required: %+v", res)
+	}
+
+	v4, err := netcidr.ParseIPv4Subnet(cfg.WGIPv4Subnet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	allow := netcidr.PeerForwarding{Mode: "private", Forwarding: "legacy", Reason: "ok", FreshUntil: now.Add(time.Hour)}
+	cfg.WGPostUp, cfg.WGPostDown = netcidr.DeriveHooksWith(v4, nil, cfg.WGNATIface, allow, now)
+	if strings.Contains(cfg.WGPostUp, "-j DROP") {
+		t.Fatal("test setup still has a DROP")
+	}
+	if res := c.Check(t.Context()); !res.OK {
+		t.Fatalf("omitted DROP still required: %+v", res)
 	}
 }
 

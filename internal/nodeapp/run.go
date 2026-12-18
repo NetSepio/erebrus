@@ -85,11 +85,16 @@ func Run(cfg *config.Config) error {
 
 	// The uplink, IPv6, tunnel subnet and NAT rules come from the host's
 	// routes (ND-18). A tunnel subnet that clashes with a host route stops
-	// startup here.
+	// startup here. The stored hello_ack is loaded first. After Apply has
+	// written the default DROP, a fresh legacy private decision re-derives
+	// the hooks without it. Stale, missing, public, and deny keep the DROP.
+	// EREBRUS_ACCESS is not an input.
+	forwarding := loadPeerForwardingDecision(ctx, st)
 	hostNet := netenv.Host()
 	if err := netenv.Apply(cfg, hostNet); err != nil {
 		return fmt.Errorf("network setup: %w", err)
 	}
+	applyPeerForwardingDecision(cfg, forwarding, time.Now())
 	logDerived(cfg)
 
 	metrics := telemetry.NewMetrics()
