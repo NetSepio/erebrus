@@ -2,6 +2,12 @@
 
 Dates are the day the work landed on `main`.
 
+## Unreleased — peer isolation and mesh relay
+
+Same-tunnel traffic stays closed. Clients on one node do not reach each other unless an operator sets a fresh legacy decision, and only on a private node. Mesh relay stays off unless `EREBRUS_MESH_RELAY` is exactly `1` and mesh admission is enabled. A client hello cannot turn admission on.
+
+Leave `EREBRUS_MESH_RELAY` unset. No new environment variable is required.
+
 ## Unreleased — two-setting nodes and trust-boundary fixes
 
 A node now needs only `MNEMONIC` and `EREBRUS_NODE_REGISTRATION_TOKEN`. It asks the gateway for its public address and location, picks the NAT uplink from the default route, sizes a tunnel subnet that does not overlap the host's routes, and logs each derived value with its source. `/api/v2/status` lists them under `derived`.
