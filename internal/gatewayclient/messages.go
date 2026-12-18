@@ -37,6 +37,10 @@ const (
 	ActionRestartFirewall          = "restart_firewall"
 	ActionResetFirewallCredentials = "reset_firewall_credentials"
 	ActionSetFirewallCredentials   = "set_firewall_credentials"
+	// ActionSyncNetwork carries a versioned member-grant snapshot. The node
+	// records that version only after the snapshot validates. It does not
+	// remove the same-tunnel DROP.
+	ActionSyncNetwork = "sync_network"
 )
 
 // Envelope wraps every WebSocket frame: {"type": "...", "data": {...}}.

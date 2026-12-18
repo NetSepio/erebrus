@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
 	droppkg "github.com/NetSepio/erebrus/internal/drop"
 	"github.com/NetSepio/erebrus/internal/firewall"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
+	"github.com/NetSepio/erebrus/internal/networkpolicy"
 	"github.com/NetSepio/erebrus/internal/pq"
 	"github.com/NetSepio/erebrus/internal/registrar"
 	"github.com/NetSepio/erebrus/internal/serviceagent"
@@ -37,6 +39,12 @@ type GatewayBridge struct {
 	status string
 
 	lastUsage map[string]usageCounters
+
+	// networkApplied is set only after sync_network validates and the
+	// version is stored. A rejected snapshot leaves it unchanged.
+	networkApplied bool
+	networkID      string
+	networkVersion int64
 }
 
 type usageCounters struct {
@@ -98,6 +106,11 @@ func (g *GatewayBridge) SetStatus(status string) {
 
 // DrainStateKey is the node_settings key holding online/draining.
 const DrainStateKey = "node_status"
+
+// NetworkGrantAppliedKey is the last sync_network snapshot that validated.
+// The version inside it is the applied version. A failed command does not
+// write this key.
+const NetworkGrantAppliedKey = "network_grant_applied"
 
 // LoadStatus returns the stored online/draining state, online by default.
 func LoadStatus(ctx context.Context, st *store.Store) string {
@@ -316,6 +329,49 @@ func (g *GatewayBridge) BuildUsageReport() gatewayclient.UsageReport {
 	return gatewayclient.UsageReport{TS: time.Now().Unix(), Peers: out}
 }
 
+// AppliedNetworkVersion reports the sync_network version recorded after a
+// snapshot validated. The second result is false until that happens.
+func (g *GatewayBridge) AppliedNetworkVersion() (networkID string, version int64, ok bool) {
+	if g == nil {
+		return "", 0, false
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if !g.networkApplied {
+		return "", 0, false
+	}
+	return g.networkID, g.networkVersion, true
+}
+
+// acceptNetworkSnapshot validates args and records the snapshot version.
+// It does not change firewall scripts, so the same-tunnel DROP stays.
+func (g *GatewayBridge) acceptNetworkSnapshot(ctx context.Context, raw json.RawMessage) error {
+	if g == nil || g.svc == nil || g.svc.st == nil {
+		return fmt.Errorf("network grants cannot be recorded")
+	}
+	var snap networkpolicy.Snapshot
+	if len(strings.TrimSpace(string(raw))) == 0 || json.Unmarshal(raw, &snap) != nil {
+		return fmt.Errorf("invalid args")
+	}
+	snap.NetworkID = strings.TrimSpace(snap.NetworkID)
+	if _, err := networkpolicy.Rules(snap); err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	if err := g.svc.st.SetSetting(ctx, NetworkGrantAppliedKey, string(encoded)); err != nil {
+		return err
+	}
+	g.mu.Lock()
+	g.networkID = snap.NetworkID
+	g.networkVersion = snap.Version
+	g.networkApplied = true
+	g.mu.Unlock()
+	return nil
+}
+
 func (g *GatewayBridge) HandleCommand(ctx context.Context, cmd gatewayclient.Command) gatewayclient.CommandResult {
 	res := gatewayclient.CommandResult{RequestID: cmd.RequestID, OK: true}
 	switch cmd.Action {
@@ -411,6 +467,13 @@ func (g *GatewayBridge) HandleCommand(ctx context.Context, cmd gatewayclient.Com
 			return res
 		}
 		if err := g.fw.SetAdminPassword(ctx, args.AdminUser, args.AdminPassword); err != nil {
+			res.OK = false
+			res.Error = err.Error()
+		}
+	case gatewayclient.ActionSyncNetwork:
+		// Validate the snapshot and record its version. Do not install
+		// rules and do not remove the same-tunnel DROP.
+		if err := g.acceptNetworkSnapshot(ctx, cmd.Args); err != nil {
 			res.OK = false
 			res.Error = err.Error()
 		}
