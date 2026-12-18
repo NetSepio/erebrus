@@ -7,7 +7,6 @@ import (
 	"net"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/NetSepio/erebrus/internal/config"
 	"github.com/NetSepio/erebrus/internal/netcidr"
@@ -139,7 +138,7 @@ func TestApplyReplacesLegacyTemplateHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !cfg.WGHooksDerived() || !strings.Contains(cfg.WGPostUp, "-I FORWARD") || !strings.Contains(cfg.WGPostUp, "-s 100.64.0.0/24 -o ens3") ||
-		!strings.Contains(cfg.WGPostUp, "-i %i -o %i -j DROP") {
+		!strings.Contains(cfg.WGPostUp, "-I FORWARD 1 -i %i -o %i -j EREBRUS-PEERS") {
 		t.Fatalf("legacy hooks not replaced: %s", cfg.WGPostUp)
 	}
 	if strings.Contains(cfg.WGPostDown, "-o eth0") {
@@ -161,9 +160,11 @@ func TestApplyKeepsCustomHooksAndWarnsWithoutMasquerade(t *testing.T) {
 	}
 	const opUp = "iptables -A FORWARD -i %i -j ACCEPT"
 	const opDown = "iptables -D FORWARD -i %i -j ACCEPT"
-	wantUp := "iptables -C FORWARD -i %i -o %i -j DROP 2>/dev/null || iptables -I FORWARD -i %i -o %i -j DROP; " + opUp
-	wantDown := "iptables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true; " + opDown
-	if cfg.WGPostUp != wantUp || cfg.WGPostDown != wantDown || cfg.WGHooksDerived() {
+	// A leftover same-tunnel DROP is deleted first. The operator's command
+	// stays, and the member chain follows it.
+	del := "iptables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true"
+	if !strings.HasPrefix(cfg.WGPostUp, del+"; "+opUp+"; ") || !strings.HasSuffix(cfg.WGPostUp, "iptables -I FORWARD 1 -i %i -o %i -j EREBRUS-PEERS") ||
+		!strings.HasSuffix(cfg.WGPostDown, "; "+opDown) || !strings.Contains(cfg.WGPostDown, "iptables -X EREBRUS-PEERS") || cfg.WGHooksDerived() {
 		t.Fatalf("custom hook replaced:\n up   %s\n down %s", cfg.WGPostUp, cfg.WGPostDown)
 	}
 	if !hasWarning(cfg, "no MASQUERADE rule for the tunnel subnet") {
@@ -277,31 +278,20 @@ func TestEgressCheck(t *testing.T) {
 	}
 }
 
-func TestEgressCheckRequiresDropOnlyWhenInstalled(t *testing.T) {
+func TestEgressCheckRequiresMemberChainJump(t *testing.T) {
 	cfg := loadConfig(t, map[string]string{"WG_IPv4_SUBNET": "100.64.0.1/24"})
 	sys := oracleHost()
 	if err := Apply(cfg, sys); err != nil {
 		t.Fatal(err)
 	}
-	sys.missing = map[string]bool{"-C FORWARD -i wg0 -o wg0 -j DROP": true}
 	c := NewChecker(cfg, sys, func() bool { return true })
 	c.SetTargets([]string{"192.0.2.1:443"})
-	if res := c.Check(t.Context()); res.OK || !strings.Contains(res.Detail, "DROP") {
-		t.Fatalf("derived DROP not required: %+v", res)
-	}
-
-	v4, err := netcidr.ParseIPv4Subnet(cfg.WGIPv4Subnet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	allow := netcidr.PeerForwarding{Mode: "private", Forwarding: "legacy", Reason: "ok", FreshUntil: now.Add(time.Hour)}
-	cfg.WGPostUp, cfg.WGPostDown = netcidr.DeriveHooksWith(v4, nil, cfg.WGNATIface, allow, now)
-	if strings.Contains(cfg.WGPostUp, "-j DROP") {
-		t.Fatal("test setup still has a DROP")
-	}
 	if res := c.Check(t.Context()); !res.OK {
-		t.Fatalf("omitted DROP still required: %+v", res)
+		t.Fatalf("healthy node failed: %+v", res)
+	}
+	sys.missing = map[string]bool{"-C FORWARD -i wg0 -o wg0 -j EREBRUS-PEERS": true}
+	if res := c.Check(t.Context()); res.OK || !strings.Contains(res.Detail, "EREBRUS-PEERS") {
+		t.Fatalf("missing jump not reported: %+v", res)
 	}
 }
 

@@ -13,9 +13,8 @@ import (
 	droppkg "github.com/NetSepio/erebrus/internal/drop"
 	"github.com/NetSepio/erebrus/internal/firewall"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
-	"github.com/NetSepio/erebrus/internal/networkpolicy"
+	"github.com/NetSepio/erebrus/internal/netcidr"
 	"github.com/NetSepio/erebrus/internal/pq"
-	"github.com/NetSepio/erebrus/internal/privdns"
 	"github.com/NetSepio/erebrus/internal/registrar"
 	"github.com/NetSepio/erebrus/internal/serviceagent"
 	"github.com/NetSepio/erebrus/internal/speedtest"
@@ -41,25 +40,15 @@ type GatewayBridge struct {
 
 	lastUsage map[string]usageCounters
 
-	// networkApplied is set only after sync_network validates and the
-	// version is stored. A rejected snapshot leaves it unchanged.
-	networkApplied bool
-	networkID      string
-	networkVersion int64
-	// onNetworkSnapshot receives the stored document after it validates.
-	// The DNS forwarder builds its private hook from that document.
-	onNetworkSnapshot func(stored string)
+	// policy applies the gateway's same-tunnel statement and private
+	// network snapshots. Nil refuses both commands.
+	policy PeerPolicy
 }
 
-// appliedNetworkSnapshot is the stored sync_network document. Grants are
-// validated by networkpolicy. Name fields are kept so a forwarder can build
-// a privdns.Snapshot. Rules are not installed.
-type appliedNetworkSnapshot struct {
-	networkpolicy.Snapshot
-	DNSLabel  string            `json:"dns_label,omitempty"`
-	DNSSuffix string            `json:"dns_suffix,omitempty"`
-	Members   []privdns.Member  `json:"members,omitempty"`
-	Services  []privdns.Service `json:"services,omitempty"`
+// PeerPolicy is the part of internal/peerpolicy the bridge drives.
+type PeerPolicy interface {
+	SetDecision(ctx context.Context, p netcidr.PeerForwarding) error
+	SyncNetwork(ctx context.Context, raw json.RawMessage) (networkID string, version int64, err error)
 }
 
 type usageCounters struct {
@@ -122,22 +111,9 @@ func (g *GatewayBridge) SetStatus(status string) {
 // DrainStateKey is the node_settings key holding online/draining.
 const DrainStateKey = "node_status"
 
-// NetworkGrantAppliedKey is the last sync_network snapshot that validated.
-// The version inside it is the applied version. Name fields in that
-// document are kept. A failed command does not write this key.
-const NetworkGrantAppliedKey = "network_grant_applied"
-
-// SetAppliedNetworkHook is called with the stored snapshot after
-// sync_network validates. Nil is ignored. The DNS forwarder uses it to
-// set or clear its private-name hook.
-func (g *GatewayBridge) SetAppliedNetworkHook(fn func(stored string)) {
-	if g == nil {
-		return
-	}
-	g.mu.Lock()
-	g.onNetworkSnapshot = fn
-	g.mu.Unlock()
-}
+// SetPeerPolicy sets the handler for sync_network and sync_access_mode.
+// With one set, hello advertises capabilities.network_sync.
+func (g *GatewayBridge) SetPeerPolicy(p PeerPolicy) { g.policy = p }
 
 // LoadStatus returns the stored online/draining state, online by default.
 func LoadStatus(ctx context.Context, st *store.Store) string {
@@ -198,10 +174,11 @@ func (g *GatewayBridge) BuildHello(_ string) gatewayclient.Hello {
 			IP:     cfg.WGEndpointHost,
 		},
 		Capabilities: gatewayclient.Capabilities{
-			AccessMode: cfg.Mode.GatewayAccessMode(),
-			Drop:       g.dropCapability(),
-			PQ:         g.pqCapability(),
-			Services:   map[string]string{"vpn": services["vpn"]},
+			AccessMode:  cfg.Mode.GatewayAccessMode(),
+			Drop:        g.dropCapability(),
+			PQ:          g.pqCapability(),
+			Services:    map[string]string{"vpn": services["vpn"]},
+			NetworkSync: g.policy != nil,
 		},
 		Endpoints:         eps,
 		DeploymentProfile: cfg.ErebrusProfile,
@@ -356,54 +333,6 @@ func (g *GatewayBridge) BuildUsageReport() gatewayclient.UsageReport {
 	return gatewayclient.UsageReport{TS: time.Now().Unix(), Peers: out}
 }
 
-// AppliedNetworkVersion reports the sync_network version recorded after a
-// snapshot validated. The second result is false until that happens.
-func (g *GatewayBridge) AppliedNetworkVersion() (networkID string, version int64, ok bool) {
-	if g == nil {
-		return "", 0, false
-	}
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	if !g.networkApplied {
-		return "", 0, false
-	}
-	return g.networkID, g.networkVersion, true
-}
-
-// acceptNetworkSnapshot validates args and records the snapshot version.
-// It does not change firewall scripts, so the same-tunnel DROP stays.
-// DNS names in the document are stored with the grants.
-func (g *GatewayBridge) acceptNetworkSnapshot(ctx context.Context, raw json.RawMessage) error {
-	if g == nil || g.svc == nil || g.svc.st == nil {
-		return fmt.Errorf("network grants cannot be recorded")
-	}
-	var snap appliedNetworkSnapshot
-	if len(strings.TrimSpace(string(raw))) == 0 || json.Unmarshal(raw, &snap) != nil {
-		return fmt.Errorf("invalid args")
-	}
-	snap.NetworkID = strings.TrimSpace(snap.NetworkID)
-	if _, err := networkpolicy.Rules(snap.Snapshot); err != nil {
-		return err
-	}
-	encoded, err := json.Marshal(snap)
-	if err != nil {
-		return err
-	}
-	if err := g.svc.st.SetSetting(ctx, NetworkGrantAppliedKey, string(encoded)); err != nil {
-		return err
-	}
-	g.mu.Lock()
-	g.networkID = snap.NetworkID
-	g.networkVersion = snap.Version
-	g.networkApplied = true
-	hook := g.onNetworkSnapshot
-	g.mu.Unlock()
-	if hook != nil {
-		hook(string(encoded))
-	}
-	return nil
-}
-
 func (g *GatewayBridge) HandleCommand(ctx context.Context, cmd gatewayclient.Command) gatewayclient.CommandResult {
 	res := gatewayclient.CommandResult{RequestID: cmd.RequestID, OK: true}
 	switch cmd.Action {
@@ -503,9 +432,32 @@ func (g *GatewayBridge) HandleCommand(ctx context.Context, cmd gatewayclient.Com
 			res.Error = err.Error()
 		}
 	case gatewayclient.ActionSyncNetwork:
-		// Validate the snapshot and record its version. Do not install
-		// rules and do not remove the same-tunnel DROP.
-		if err := g.acceptNetworkSnapshot(ctx, cmd.Args); err != nil {
+		if g.policy == nil {
+			res.OK = false
+			res.Error = "network sync is not available"
+			return res
+		}
+		networkID, version, err := g.policy.SyncNetwork(ctx, cmd.Args)
+		res.NetworkID = networkID
+		if err != nil {
+			res.OK = false
+			res.Error = err.Error()
+			return res
+		}
+		res.AppliedVersion = &version
+	case gatewayclient.ActionSyncAccessMode:
+		if g.policy == nil {
+			res.OK = false
+			res.Error = "network sync is not available"
+			return res
+		}
+		var mode gatewayclient.AuthoritativeAccessMode
+		if len(strings.TrimSpace(string(cmd.Args))) == 0 || json.Unmarshal(cmd.Args, &mode) != nil {
+			res.OK = false
+			res.Error = "invalid args"
+			return res
+		}
+		if err := g.policy.SetDecision(ctx, mode.PeerForwarding()); err != nil {
 			res.OK = false
 			res.Error = err.Error()
 		}

@@ -2,7 +2,6 @@ package dns
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -14,57 +13,101 @@ import (
 	"github.com/miekg/dns"
 )
 
+// PrivateNames answers names under erebrus.internal for the tunnel DNS
+// servers. The zero value holds no names. Every name in the zone is answered
+// here and never sent upstream, whether or not it exists.
+type PrivateNames struct {
+	mu    sync.RWMutex
+	table privdns.Table
+}
+
+// Set replaces the records. It is safe to call while a server is running.
+func (p *PrivateNames) Set(t privdns.Table) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.table = t
+	p.mu.Unlock()
+}
+
+// Answer writes the reply to a query for a private name and reports true.
+// It writes nothing and reports false for every other name, which the
+// caller resolves as before.
+//
+// A name the requester may resolve gets its address, or an empty NOERROR
+// reply when the query type has no record (AAAA for an IPv4 member, HTTPS,
+// and so on). A name that does not exist and a name the requester may not
+// resolve both get NXDOMAIN.
+func (p *PrivateNames) Answer(w dns.ResponseWriter, r *dns.Msg) bool {
+	if p == nil || w == nil || r == nil || len(r.Question) == 0 {
+		return false
+	}
+	inZone := false
+	for _, q := range r.Question {
+		if privdns.InZoneName(q.Name) {
+			inZone = true
+			break
+		}
+	}
+	if !inZone {
+		return false
+	}
+	// A second question would be forwarded with the private name. Refuse
+	// the whole message instead.
+	if len(r.Question) != 1 {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Authoritative = true
+		m.Rcode = dns.RcodeRefused
+		_ = w.WriteMsg(m)
+		return true
+	}
+	q := r.Question[0]
+	requester := ""
+	if w.RemoteAddr() != nil {
+		requester = w.RemoteAddr().String()
+	}
+	p.mu.RLock()
+	table := p.table
+	p.mu.RUnlock()
+	ip, err := table.Lookup(q.Name, requester)
+	if errors.Is(err, privdns.ErrNotFound) {
+		return false
+	}
+	m := new(dns.Msg)
+	m.SetReply(r)
+	m.Authoritative = true
+	if err != nil {
+		m.Rcode = dns.RcodeNameError
+	} else {
+		appendPrivateAnswer(m, q, ip)
+	}
+	_ = w.WriteMsg(m)
+	return true
+}
+
 // ForwarderConfig forwards queries from VPN clients to an upstream resolver.
 type ForwarderConfig struct {
 	ListenAddr string // e.g. 10.0.0.1:53
 	Upstream   string // e.g. adguardhome:53 or erebrus-sentinel:53
-	// Private, when set, is asked for one exact name before any upstream
-	// exchange. Nil leaves every query on the upstream path. The function
-	// must not forward. ErrNotFound, including a public name, still uses
-	// Upstream. Any other error is answered here and is not exchanged.
-	Private func(name, requesterCIDR string) (string, error)
+	// Private, when set, answers erebrus.internal names before any upstream
+	// exchange.
+	Private *PrivateNames
 }
 
 // Forwarder is a simple DNS proxy for Shield/Sentinel profiles.
 type Forwarder struct {
-	mu  sync.RWMutex
 	cfg ForwarderConfig
 	srv *dns.Server
 	// upstreamExchange, when set, replaces the dial to Upstream. Production
-	// leaves it nil. Tests set it so a private hit that leaves the node
-	// fails without listening.
+	// leaves it nil. Tests set it to see which queries leave the node.
 	upstreamExchange func(m *dns.Msg, address string) (*dns.Msg, time.Duration, error)
 }
 
 // NewForwarder constructs a forwarder (call Start to listen).
 func NewForwarder(cfg ForwarderConfig) *Forwarder {
 	return &Forwarder{cfg: cfg}
-}
-
-// PrivateFromSnapshot builds the forwarder hook from a stored sync_network
-// document. An empty document returns nil so public DNS is unchanged. The
-// hook is a privdns.Snapshot lookup: a hit is answered here, and a
-// non-member or a .local name is not sent upstream.
-func PrivateFromSnapshot(stored string) func(name, requesterCIDR string) (string, error) {
-	if strings.TrimSpace(stored) == "" {
-		return nil
-	}
-	var snap privdns.Snapshot
-	if err := json.Unmarshal([]byte(stored), &snap); err != nil {
-		return nil
-	}
-	return snap.Lookup
-}
-
-// SetPrivate replaces the private-name hook. Nil leaves every query on the
-// upstream path. It is safe to call while the forwarder is running.
-func (f *Forwarder) SetPrivate(lookup func(name, requesterCIDR string) (string, error)) {
-	if f == nil {
-		return
-	}
-	f.mu.Lock()
-	f.cfg.Private = lookup
-	f.mu.Unlock()
 }
 
 // Start listens until ctx is cancelled.
@@ -83,7 +126,7 @@ func (f *Forwarder) Start(ctx context.Context) error {
 }
 
 func (f *Forwarder) handle(w dns.ResponseWriter, r *dns.Msg) {
-	if f.answerPrivate(w, r) {
+	if f.cfg.Private.Answer(w, r) {
 		return
 	}
 	up := f.cfg.Upstream
@@ -106,69 +149,6 @@ func (f *Forwarder) exchangeQuery(m *dns.Msg, addr string) (*dns.Msg, time.Durat
 	}
 	c := &dns.Client{Timeout: 5 * time.Second}
 	return c.Exchange(m, addr)
-}
-
-// classifyPrivate is the forwarder's private-name decision. A nil lookup
-// forwards, which is the production path. Not-found also forwards, so a
-// public name stays on the upstream exchange. A hit, a .local name, a
-// non-member, and a loopback endpoint do not forward, and a loopback
-// address is not returned.
-func classifyPrivate(lookup func(name, requesterCIDR string) (string, error), name, requesterCIDR string) (addr string, forward bool) {
-	if lookup == nil {
-		return "", true
-	}
-	addr, err := lookup(name, requesterCIDR)
-	if errors.Is(err, privdns.ErrNotFound) {
-		return "", true
-	}
-	if err != nil || isLoopbackAnswer(addr) {
-		return "", false
-	}
-	return addr, false
-}
-
-func isLoopbackAnswer(addr string) bool {
-	ip := net.ParseIP(strings.TrimSpace(addr))
-	if ip == nil {
-		return addr == "127.0.0.1" || addr == "::1"
-	}
-	if ip4 := ip.To4(); ip4 != nil {
-		ip = ip4
-	}
-	s := ip.String()
-	return ip.IsLoopback() || s == "127.0.0.1" || s == "::1"
-}
-
-func (f *Forwarder) answerPrivate(w dns.ResponseWriter, r *dns.Msg) bool {
-	if f == nil || r == nil || len(r.Question) != 1 || w == nil {
-		return false
-	}
-	f.mu.RLock()
-	lookup := f.cfg.Private
-	f.mu.RUnlock()
-	if lookup == nil {
-		return false
-	}
-	q := r.Question[0]
-	requester := ""
-	if w.RemoteAddr() != nil {
-		requester = w.RemoteAddr().String()
-	}
-	addr, forward := classifyPrivate(lookup, q.Name, requester)
-	if forward {
-		return false
-	}
-	m := new(dns.Msg)
-	m.SetReply(r)
-	m.Authoritative = true
-	if ip := net.ParseIP(addr); ip != nil && !isLoopbackAnswer(addr) {
-		appendPrivateAnswer(m, q, ip)
-	}
-	if len(m.Answer) == 0 {
-		m.Rcode = dns.RcodeServerFailure
-	}
-	_ = w.WriteMsg(m)
-	return true
 }
 
 func appendPrivateAnswer(m *dns.Msg, q dns.Question, ip net.IP) {

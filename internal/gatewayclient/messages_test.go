@@ -258,3 +258,37 @@ func TestProtocolDocCarriesV21Examples(t *testing.T) {
 		}
 	}
 }
+
+// The gateway reads these names; a rename here silently stops network
+// acknowledgements and the capability check.
+func TestNetworkSyncWireNames(t *testing.T) {
+	version := int64(7)
+	raw, err := json.Marshal(CommandResult{RequestID: "r", OK: true, NetworkID: "net-1", AppliedVersion: &version})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(raw); got != `{"network_id":"net-1","applied_version":7,"request_id":"r","ok":true,"error":""}` {
+		t.Fatalf("command_result = %s", got)
+	}
+	raw, err = json.Marshal(CommandResult{RequestID: "r", OK: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(raw); got != `{"request_id":"r","ok":true,"error":""}` {
+		t.Fatalf("plain command_result = %s", got)
+	}
+	raw, err = json.Marshal(Capabilities{NetworkSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(raw); got != `{"network_sync":true}` {
+		t.Fatalf("capabilities = %s", got)
+	}
+	if ActionSyncNetwork != "sync_network" || ActionSyncAccessMode != "sync_access_mode" {
+		t.Fatal("command action names changed")
+	}
+	var none *AuthoritativeAccessMode
+	if p := none.PeerForwarding(); p.Reason != "missing" {
+		t.Fatalf("nil statement = %+v", p)
+	}
+}

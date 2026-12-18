@@ -37,10 +37,14 @@ const (
 	ActionRestartFirewall          = "restart_firewall"
 	ActionResetFirewallCredentials = "reset_firewall_credentials"
 	ActionSetFirewallCredentials   = "set_firewall_credentials"
-	// ActionSyncNetwork carries a versioned member-grant snapshot. The node
-	// records that version only after the snapshot validates. It does not
-	// remove the same-tunnel DROP.
+	// ActionSyncNetwork carries one private network's versioned snapshot.
+	// The node installs its grants and answers with network_id and, on
+	// success, applied_version.
 	ActionSyncNetwork = "sync_network"
+	// ActionSyncAccessMode carries the same object as
+	// hello_ack.authoritative_access_mode. The gateway sends it when the
+	// statement changes and as a periodic refresh.
+	ActionSyncAccessMode = "sync_access_mode"
 )
 
 // Envelope wraps every WebSocket frame: {"type": "...", "data": {...}}.
@@ -75,6 +79,9 @@ type Capabilities struct {
 	// Services carries vpn: active | degraded | down (v2.1, I6). The
 	// top-level services map carries the same value for older gateways.
 	Services map[string]string `json:"services,omitempty"`
+	// NetworkSync is true on a node that applies sync_network and
+	// sync_access_mode. The gateway sends neither to a node without it.
+	NetworkSync bool `json:"network_sync,omitempty"`
 }
 
 // DropCapability advertises stable Drop feature flags.
@@ -157,10 +164,15 @@ type HelloAck struct {
 // PeerForwarding converts the gateway object. A missing object is reason
 // "missing", which denies same-tunnel forwarding.
 func (a HelloAck) PeerForwarding() netcidr.PeerForwarding {
-	if a.AuthoritativeAccessMode == nil {
+	return a.AuthoritativeAccessMode.PeerForwarding()
+}
+
+// PeerForwarding converts the gateway object. A nil object is reason
+// "missing", and a fresh_until that does not parse is left zero; both deny.
+func (m *AuthoritativeAccessMode) PeerForwarding() netcidr.PeerForwarding {
+	if m == nil {
 		return netcidr.PeerForwarding{Reason: "missing"}
 	}
-	m := a.AuthoritativeAccessMode
 	p := netcidr.PeerForwarding{Mode: m.Mode, Forwarding: m.Forwarding, Reason: m.Reason}
 	if raw := strings.TrimSpace(m.FreshUntil); raw != "" {
 		if ts, err := time.Parse(time.RFC3339, raw); err == nil {
@@ -255,9 +267,13 @@ type Command struct {
 // CommandResult is node → gateway.
 type CommandResult struct {
 	PolicyVersion *int64 `json:"policy_version,omitempty"`
-	RequestID     string `json:"request_id"`
-	OK            bool   `json:"ok"`
-	Error         string `json:"error"`
+	// NetworkID and AppliedVersion answer sync_network. NetworkID is set
+	// whenever the snapshot named one; AppliedVersion only on success.
+	NetworkID      string `json:"network_id,omitempty"`
+	AppliedVersion *int64 `json:"applied_version,omitempty"`
+	RequestID      string `json:"request_id"`
+	OK             bool   `json:"ok"`
+	Error          string `json:"error"`
 }
 
 func wrap(msgType string, payload any) ([]byte, error) {

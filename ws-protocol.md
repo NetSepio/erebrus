@@ -219,10 +219,70 @@ an explicit `WG_ENDPOINT_HOST` only logs a warning.
 ### `hello_ack.authoritative_access_mode` (gateway → node)
 
 `hello_ack` may include `authoritative_access_mode` with `mode`, `forwarding`,
-`reason`, `as_of`, and `fresh_until`. The node denies same-tunnel forwarding
-unless `forwarding` is `legacy`, `reason` is `ok`, `mode` is `private`, and
-`fresh_until` is in the future. A missing object denies. The node does not
-treat its own `EREBRUS_ACCESS` as that decision.
+`reason`, `as_of`, and `fresh_until`. It decides whether clients of this node
+may reach each other through it. The node lets them only while `forwarding`
+is `legacy`, `reason` is `ok`, `mode` is `private`, and `fresh_until` is in
+the future. A missing object denies, so a node on a gateway that predates
+this field isolates its clients. The node does not treat its own
+`EREBRUS_ACCESS` as that decision.
+
+The node applies the statement to the running interface as soon as it
+arrives, stores it, and applies the stored one after a restart while it is
+still fresh. When `fresh_until` passes without a newer statement the node
+isolates its clients again within a minute. The node logs one line each time
+the policy in force changes.
+
+### `sync_access_mode` command (gateway → node)
+
+`args` is the same object as `hello_ack.authoritative_access_mode`. The
+gateway sends it when the statement changes and as a periodic refresh. The
+node handles it exactly like the object in `hello_ack` and answers with an
+ordinary `command_result`.
+
+### `sync_network` command (gateway → node)
+
+`args` is one private network bound to this node:
+
+```json
+{"network_id":"…","node_peer_id":"…","status":"active","version":7,
+ "dns_suffix":"lab.erebrus.internal",
+ "members":[{"id":"m1","dns_name":"laptop.lab.erebrus.internal","tunnel_address":"100.64.0.2","state":"active"}],
+ "services":[{"id":"s1","member_id":"m2","dns_name":"ollama.lab.erebrus.internal","protocol":"tcp","port":11434}],
+ "grants":[{"id":"g1","src_member_id":"m1","dst_service_id":"s1","protocol":"tcp","port":11434,"expires_at":"2027-01-01T00:00:00Z"}]}
+```
+
+- `version` only increases for a `network_id`. The node re-applies an equal
+  version and refuses a lower one. `status: "closed"` removes the network;
+  the node remembers that version so an older snapshot cannot bring it back.
+- A grant names its source member and exactly one of `dst_member_id` and
+  `dst_service_id`. `tcp` or `udp` with a port allows that port. `any` with a
+  port allows it on both. `any` with port `0` allows everything and is only
+  valid between two members.
+- The node refuses the whole snapshot, and keeps what it had, when it is for
+  another `node_peer_id`, a member's `tunnel_address` is not a single host
+  inside this node's WireGuard subnet, a grant names a member or service that
+  is not in the snapshot, or a protocol or port is outside the list above.
+- A grant whose member is `disabled` or has no `tunnel_address` yet, and a
+  grant past `expires_at`, is left out. Expiry is enforced on the node.
+- Everything not granted is dropped. Removing a grant also cuts connections
+  that were opened under it.
+- Names under `erebrus.internal` are answered by the node's tunnel DNS server
+  and never forwarded. A member resolves its own names and the names it holds
+  a grant to; every other query in the zone gets NXDOMAIN.
+
+The reply carries the network and, on success, the version now in force:
+
+```json
+{"type":"command_result","data":{"request_id":"r1","ok":true,"error":"","network_id":"…","applied_version":7}}
+```
+
+A failed apply answers `ok: false` with `network_id` and no
+`applied_version`.
+
+### `hello.capabilities.network_sync` (node → gateway)
+
+`true` on a node that implements `sync_access_mode` and `sync_network`. The
+gateway sends neither command to a node without it.
 
 ### `probe_result` (gateway → node, new message)
 

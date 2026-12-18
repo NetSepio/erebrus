@@ -177,40 +177,22 @@ func IsolationEnabled(p PeerForwarding, now time.Time) bool {
 	return true
 }
 
-func sameTunnelDropRule(ipv6 bool, wgIface string) Rule {
-	return Rule{IPv6: ipv6, Chain: "FORWARD", Spec: []string{"-i", wgIface, "-o", wgIface, "-j", "DROP"}}
-}
+// PeerChain is the filter chain that decides traffic from one tunnel member
+// to another. PostUp creates it holding a single DROP and jumps to it from
+// the head of FORWARD. The running node replaces its contents (see
+// internal/peerpolicy); nothing else writes to it.
+const PeerChain = "EREBRUS-PEERS"
 
-func isSameTunnelDrop(r Rule) bool {
-	if r.Table != "" || r.Chain != "FORWARD" {
-		return false
-	}
-	in, out, target := "", "", ""
-	for i := 0; i < len(r.Spec); i++ {
-		switch r.Spec[i] {
-		case "-i":
-			if i+1 < len(r.Spec) {
-				in = r.Spec[i+1]
-			}
-		case "-o":
-			if i+1 < len(r.Spec) {
-				out = r.Spec[i+1]
-			}
-		case "-j":
-			if i+1 < len(r.Spec) {
-				target = r.Spec[i+1]
-			}
-		}
-	}
-	return target == "DROP" && in != "" && in == out
+// PeerChainJump is the FORWARD rule that sends same-tunnel traffic to
+// PeerChain. wgIface may be wg-quick's %i placeholder.
+func PeerChainJump(ipv6 bool, wgIface string) Rule {
+	return Rule{IPv6: ipv6, Chain: "FORWARD", Spec: []string{"-i", wgIface, "-o", wgIface, "-j", PeerChain}}
 }
 
 // NATRules lists the FORWARD and MASQUERADE rules for the tunnel subnets.
-// wgIface may be wg-quick's %i placeholder. outIface is the uplink.
-//
-// Each family ends with a same-tunnel FORWARD DROP. DeriveHooks inserts with
-// -I in slice order, so that DROP is the last FORWARD rule and lands at the
-// head of FORWARD, ahead of both accepts.
+// wgIface may be wg-quick's %i placeholder. outIface is the uplink. The
+// same-tunnel decision is not in this list: PeerChainJump sends that traffic
+// to PeerChain before either accept is reached.
 func NATRules(v4Net, v6Net *net.IPNet, wgIface, outIface string) []Rule {
 	if outIface == "" {
 		outIface = defaultNATIF
@@ -222,7 +204,6 @@ func NATRules(v4Net, v6Net *net.IPNet, wgIface, outIface string) []Rule {
 			Rule{IPv6: ipv6, Chain: "FORWARD", Spec: []string{"-i", wgIface, "-s", s, "-j", "ACCEPT"}},
 			Rule{IPv6: ipv6, Chain: "FORWARD", Spec: []string{"-o", wgIface, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"}},
 			Rule{IPv6: ipv6, Table: "nat", Chain: "POSTROUTING", Spec: []string{"-s", s, "-o", outIface, "-j", "MASQUERADE"}},
-			sameTunnelDropRule(ipv6, wgIface),
 		)
 	}
 	if v4Net != nil {
@@ -232,16 +213,6 @@ func NATRules(v4Net, v6Net *net.IPNet, wgIface, outIface string) []Rule {
 		add(true, v6Net)
 	}
 	return rules
-}
-
-func omitSameTunnelDrop(rules []Rule) []Rule {
-	out := make([]Rule, 0, len(rules))
-	for _, r := range rules {
-		if !isSameTunnelDrop(r) {
-			out = append(out, r)
-		}
-	}
-	return out
 }
 
 func hookScripts(rules []Rule) (up, down string) {
@@ -256,55 +227,105 @@ func hookScripts(rules []Rule) (up, down string) {
 	return strings.Join(upParts, "; "), strings.Join(downParts, "; ")
 }
 
-// DeriveHooks builds wg-quick PostUp/PostDown from the configured subnets.
-// Same-tunnel forwarding is denied. outIface is the uplink, normally the
-// default-route interface. %i is the WG interface.
-//
-// The rules are inserted at the top of their chains, so a host firewall that
-// ends FORWARD with a REJECT cannot shadow them, and each insert is skipped
-// when the rule is already there. PostDown deletes the same rules in reverse
-// order and tolerates rules that are already gone, so wg-quick down always
-// runs to the end.
-func DeriveHooks(v4Net, v6Net *net.IPNet, outIface string) (up, down string) {
-	return DeriveHooksWith(v4Net, v6Net, outIface, PeerForwarding{}, time.Time{})
-}
-
-// DeriveHooksWith is DeriveHooks but omits the same-tunnel DROP when
-// isolation is disabled. The default DeriveHooks path keeps the DROP.
-func DeriveHooksWith(v4Net, v6Net *net.IPNet, outIface string, p PeerForwarding, now time.Time) (up, down string) {
-	rules := NATRules(v4Net, v6Net, "%i", outIface)
-	if !IsolationEnabled(p, now) {
-		rules = omitSameTunnelDrop(rules)
+// peerChainCommands returns the PostUp and PostDown commands for one address
+// family. PostUp leaves PeerChain holding only a DROP and puts the jump at
+// position 1 of FORWARD: the jump is deleted and inserted again, so it ends
+// above every rule an earlier command or an earlier run inserted.
+func peerChainCommands(ipv6 bool) (up, down []string) {
+	jump := PeerChainJump(ipv6, "%i")
+	bin := jump.Binary()
+	spec := strings.Join(jump.Spec, " ")
+	quiet := " 2>/dev/null || true"
+	up = []string{
+		bin + " -N " + PeerChain + quiet,
+		bin + " -F " + PeerChain,
+		bin + " -A " + PeerChain + " -j DROP",
+		bin + " -D FORWARD " + spec + quiet,
+		bin + " -I FORWARD 1 " + spec,
 	}
-	return hookScripts(rules)
-}
-
-func sameTunnelDropRules(ipv6 bool) []Rule {
-	rules := []Rule{sameTunnelDropRule(false, "%i")}
-	if ipv6 {
-		rules = append(rules, sameTunnelDropRule(true, "%i"))
-	}
-	return rules
-}
-
-// EnsureSameTunnelDrop prepends the same-tunnel FORWARD DROP to a custom
-// hook and the matching deletes to PostDown. The operator's other commands,
-// including MASQUERADE, are left in place. ipv6 adds the ip6tables rule.
-// A later call replaces any DROP commands this function added.
-func EnsureSameTunnelDrop(postUp, postDown string, ipv6 bool) (string, string) {
-	upDrop, downDrop := sameTunnelDropCommandList(true)
-	postUp = removeCommands(postUp, upDrop)
-	postDown = removeCommands(postDown, downDrop)
-	upPrefix, downPrefix := hookScripts(sameTunnelDropRules(ipv6))
-	return joinHooks(upPrefix, postUp), joinHooks(downPrefix, postDown)
-}
-
-func sameTunnelDropCommandList(ipv6 bool) (up, down []string) {
-	for _, r := range sameTunnelDropRules(ipv6) {
-		up = append(up, r.insertCommand())
-		down = append(down, r.deleteCommand())
+	down = []string{
+		bin + " -D FORWARD " + spec + quiet,
+		bin + " -F " + PeerChain + quiet,
+		bin + " -X " + PeerChain + quiet,
 	}
 	return up, down
+}
+
+func peerChainHooks(v4, v6 bool) (up, down []string) {
+	if v4 {
+		u, d := peerChainCommands(false)
+		up, down = append(up, u...), append(down, d...)
+	}
+	if v6 {
+		u, d := peerChainCommands(true)
+		up, down = append(up, u...), append(down, d...)
+	}
+	return up, down
+}
+
+// DeriveHooks builds wg-quick PostUp/PostDown from the configured subnets.
+// outIface is the uplink, normally the default-route interface. %i is the
+// WG interface.
+//
+// The NAT and FORWARD rules are inserted at the top of their chains, so a
+// host firewall that ends FORWARD with a REJECT cannot shadow them, and each
+// insert is skipped when the rule is already there. The same-tunnel chain
+// and its jump come last, so the jump is the first FORWARD rule and member
+// to member traffic is dropped until the node applies the gateway's
+// decision. PostDown removes the jump and the chain, then deletes the other
+// rules in reverse order; it tolerates rules that are already gone, so
+// wg-quick down always runs to the end.
+func DeriveHooks(v4Net, v6Net *net.IPNet, outIface string) (up, down string) {
+	natUp, natDown := hookScripts(NATRules(v4Net, v6Net, "%i", outIface))
+	chainUp, chainDown := peerChainHooks(v4Net != nil, v6Net != nil)
+	// An earlier build inserted a bare same-tunnel DROP into FORWARD, and
+	// wg-quick down of the new config does not run that build's PostDown.
+	// The leftover rule sits under the jump and drops traffic an open chain
+	// returns. Delete it before the chain is created. An operator who wants
+	// the same rule puts it back in a custom PostUp, which runs after this
+	// delete and before the jump.
+	for _, f := range []struct {
+		on  bool
+		bin string
+	}{{v4Net != nil, "iptables"}, {v6Net != nil, "ip6tables"}} {
+		if f.on {
+			chainUp = append([]string{legacySameTunnelDropDelete(f.bin)}, chainUp...)
+		}
+	}
+	return joinHooks(natUp, strings.Join(chainUp, "; ")), joinHooks(strings.Join(chainDown, "; "), natDown)
+}
+
+// legacySameTunnelDropDelete removes one bare same-tunnel DROP. The rule
+// text is the same as an operator rule, so the delete runs before a custom
+// PostUp and the operator script can insert its own copy again.
+func legacySameTunnelDropDelete(bin string) string {
+	return bin + " -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true"
+}
+
+func legacySameTunnelDropDeletes(ipv6 bool) []string {
+	out := []string{legacySameTunnelDropDelete("iptables")}
+	if ipv6 {
+		out = append(out, legacySameTunnelDropDelete("ip6tables"))
+	}
+	return out
+}
+
+// EnsurePeerChain adds the same-tunnel chain to a custom hook. A leftover
+// same-tunnel DROP is deleted first, then the operator's PostUp commands
+// run, then the chain commands, so the jump lands above any rule the
+// operator inserts. The chain commands go before the operator's PostDown
+// commands. MASQUERADE is left in place. ipv6 adds the ip6tables commands.
+// A later call replaces the commands an earlier call added.
+func EnsurePeerChain(postUp, postDown string, ipv6 bool) (string, string) {
+	allUp, allDown := peerChainHooks(true, true)
+	allUp = append(legacySameTunnelDropDeletes(true), allUp...)
+	postUp = removeCommands(postUp, allUp)
+	postDown = removeCommands(postDown, allDown)
+	// A trailing ";" on the operator's script would join into ";;".
+	postUp = strings.TrimRight(strings.TrimSpace(postUp), "; ")
+	postDown = strings.TrimLeft(strings.TrimSpace(postDown), "; ")
+	up, down := peerChainHooks(true, ipv6)
+	return joinHooks(strings.Join(legacySameTunnelDropDeletes(ipv6), "; "), joinHooks(postUp, strings.Join(up, "; "))), joinHooks(strings.Join(down, "; "), postDown)
 }
 
 func removeCommands(script string, cmds []string) string {

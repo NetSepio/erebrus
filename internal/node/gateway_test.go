@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -14,8 +15,7 @@ import (
 	"github.com/NetSepio/erebrus/internal/config"
 	"github.com/NetSepio/erebrus/internal/firewall"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
-	"github.com/NetSepio/erebrus/internal/networkpolicy"
-	"github.com/NetSepio/erebrus/internal/privdns"
+	"github.com/NetSepio/erebrus/internal/netcidr"
 	"github.com/NetSepio/erebrus/internal/stealth"
 	"github.com/NetSepio/erebrus/internal/store"
 	"github.com/NetSepio/erebrus/internal/wg"
@@ -50,129 +50,98 @@ func TestSyncFirewallCommandReportsAppliedVersion(t *testing.T) {
 	}
 }
 
-func TestSyncNetworkRecordsVersionWithoutRemovingDrop(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "node.db"))
-	if err != nil {
-		t.Fatal(err)
+// fakePeerPolicy records what the bridge hands to the policy.
+type fakePeerPolicy struct {
+	decisions []netcidr.PeerForwarding
+	synced    []string
+	err       error
+}
+
+func (f *fakePeerPolicy) SetDecision(_ context.Context, p netcidr.PeerForwarding) error {
+	f.decisions = append(f.decisions, p)
+	return f.err
+}
+
+func (f *fakePeerPolicy) SyncNetwork(_ context.Context, raw json.RawMessage) (string, int64, error) {
+	f.synced = append(f.synced, string(raw))
+	if f.err != nil {
+		return "net-1", 0, f.err
 	}
-	defer st.Close()
-	const dropUp = "iptables -C FORWARD -i %i -o %i -j DROP 2>/dev/null || iptables -I FORWARD -i %i -o %i -j DROP"
-	cfg := &config.Config{WGPostUp: dropUp, WGPostDown: "iptables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true"}
-	bridge := &GatewayBridge{svc: &Service{cfg: cfg, st: st}}
-	run := func(args string) gatewayclient.CommandResult {
+	return "net-1", 7, nil
+}
+
+// The gateway records a network as applied only when the reply carries
+// network_id and applied_version, so both must be on the wire.
+func TestSyncNetworkCommandReportsAppliedVersion(t *testing.T) {
+	policy := &fakePeerPolicy{}
+	bridge := &GatewayBridge{}
+	bridge.SetPeerPolicy(policy)
+	run := func() map[string]json.RawMessage {
 		t.Helper()
-		return bridge.HandleCommand(t.Context(), gatewayclient.Command{
-			Action: gatewayclient.ActionSyncNetwork, RequestID: "net", Args: json.RawMessage(args),
+		res := bridge.HandleCommand(t.Context(), gatewayclient.Command{
+			Action: gatewayclient.ActionSyncNetwork, RequestID: "net", Args: json.RawMessage(`{"network_id":"net-1","version":7}`),
 		})
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		return fields
 	}
 
-	wildcard := `{"network_id":"net-1","version":4,"grants":[{"src":"100.64.0.2/32","dst":"0.0.0.0/0","protocol":"tcp","port":443}]}`
-	if res := run(wildcard); res.OK || res.PolicyVersion != nil {
-		t.Fatalf("wildcard applied: %+v", res)
+	ok := run()
+	if string(ok["ok"]) != "true" || string(ok["network_id"]) != `"net-1"` || string(ok["applied_version"]) != "7" || string(ok["request_id"]) != `"net"` {
+		t.Fatalf("success reply = %v", ok)
 	}
-	if _, _, ok := bridge.AppliedNetworkVersion(); ok {
-		t.Fatal("wildcard reported a version")
-	}
-	if stored, err := st.GetSetting(t.Context(), NetworkGrantAppliedKey); err != nil || stored != "" {
-		t.Fatalf("wildcard stored %q (%v)", stored, err)
-	}
-	if cfg.WGPostUp != dropUp {
-		t.Fatalf("wildcard removed the DROP: %s", cfg.WGPostUp)
+	if len(policy.synced) != 1 || policy.synced[0] != `{"network_id":"net-1","version":7}` {
+		t.Fatalf("policy saw %v", policy.synced)
 	}
 
-	good := `{"network_id":"net-1","version":4,"grants":[{"src":"100.64.0.2/32","dst":"100.64.0.3/32","protocol":"tcp","port":443}]}`
-	if res := run(good); !res.OK || res.Error != "" || res.PolicyVersion != nil {
-		t.Fatalf("grant not accepted: %+v", res)
-	}
-	id, version, ok := bridge.AppliedNetworkVersion()
-	if !ok || id != "net-1" || version != 4 {
-		t.Fatalf("applied = %q %d %v", id, version, ok)
-	}
-	stored, err := st.GetSetting(t.Context(), NetworkGrantAppliedKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var snap networkpolicy.Snapshot
-	if err := json.Unmarshal([]byte(stored), &snap); err != nil {
-		t.Fatal(err)
-	}
-	if snap.Version != 4 || snap.NetworkID != "net-1" || len(snap.Grants) != 1 {
-		t.Fatalf("stored snapshot = %+v", snap)
-	}
-	if cfg.WGPostUp != dropUp || !strings.Contains(cfg.WGPostUp, "-j DROP") {
-		t.Fatalf("accepted grant removed the DROP: %s", cfg.WGPostUp)
+	policy.err = errors.New("network snapshot: version must be greater than 0")
+	failed := run()
+	if string(failed["ok"]) != "false" || string(failed["network_id"]) != `"net-1"` || failed["applied_version"] != nil ||
+		!strings.Contains(string(failed["error"]), "version must be greater") {
+		t.Fatalf("failure reply = %v", failed)
 	}
 
-	if res := run(wildcard); res.OK {
-		t.Fatal("later wildcard replaced the applied snapshot")
-	}
-	if _, version, ok := bridge.AppliedNetworkVersion(); !ok || version != 4 {
-		t.Fatalf("applied version changed after reject: %d %v", version, ok)
-	}
-	if again, _ := st.GetSetting(t.Context(), NetworkGrantAppliedKey); again != stored {
-		t.Fatalf("stored snapshot changed after reject: %s", again)
-	}
-	if cfg.WGPostUp != dropUp {
-		t.Fatalf("rejected grant removed the DROP: %s", cfg.WGPostUp)
+	without := &GatewayBridge{}
+	if res := without.HandleCommand(t.Context(), gatewayclient.Command{Action: gatewayclient.ActionSyncNetwork, RequestID: "net", Args: json.RawMessage(`{}`)}); res.OK || res.AppliedVersion != nil {
+		t.Fatalf("bridge without a policy accepted sync_network: %+v", res)
 	}
 }
 
-func TestSyncNetworkStoresPrivateNames(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "node.db"))
-	if err != nil {
-		t.Fatal(err)
+func TestSyncAccessModeCommandReachesPolicy(t *testing.T) {
+	policy := &fakePeerPolicy{}
+	bridge := &GatewayBridge{}
+	bridge.SetPeerPolicy(policy)
+	fresh := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
+	args := `{"mode":"private","forwarding":"legacy","reason":"ok","as_of":"2026-12-18T12:00:00Z","fresh_until":"` + fresh.Format(time.RFC3339) + `"}`
+	res := bridge.HandleCommand(t.Context(), gatewayclient.Command{Action: gatewayclient.ActionSyncAccessMode, RequestID: "mode", Args: json.RawMessage(args)})
+	if !res.OK || res.Error != "" || res.RequestID != "mode" {
+		t.Fatalf("reply = %+v", res)
 	}
-	defer st.Close()
-	const dropUp = "iptables -C FORWARD -i %i -o %i -j DROP 2>/dev/null || iptables -I FORWARD -i %i -o %i -j DROP"
-	cfg := &config.Config{WGPostUp: dropUp}
-	bridge := &GatewayBridge{svc: &Service{cfg: cfg, st: st}}
-	var storedHook string
-	bridge.SetAppliedNetworkHook(func(stored string) { storedHook = stored })
+	if len(policy.decisions) != 1 {
+		t.Fatalf("decisions = %v", policy.decisions)
+	}
+	got := policy.decisions[0]
+	if got.Mode != "private" || got.Forwarding != "legacy" || got.Reason != "ok" || !got.FreshUntil.Equal(fresh) {
+		t.Fatalf("decision = %+v", got)
+	}
 
-	rejected := `{"network_id":"net-1","version":4,"dns_suffix":"lab.erebrus.internal","grants":[{"src":"100.96.4.2/32","dst":"0.0.0.0/0","protocol":"tcp","port":443}],"members":[{"dns_label":"laptop","tunnel_address":"100.96.4.2/32"}]}`
-	if res := bridge.HandleCommand(t.Context(), gatewayclient.Command{
-		Action: gatewayclient.ActionSyncNetwork, RequestID: "net", Args: json.RawMessage(rejected),
-	}); res.OK || storedHook != "" {
-		t.Fatalf("wildcard published names: %+v hook=%q", res, storedHook)
+	for _, bad := range []string{``, `{`, `"legacy"`} {
+		res := bridge.HandleCommand(t.Context(), gatewayclient.Command{Action: gatewayclient.ActionSyncAccessMode, RequestID: "mode", Args: json.RawMessage(bad)})
+		if res.OK {
+			t.Errorf("args %q accepted", bad)
+		}
 	}
-
-	good := `{
-		"network_id":"net-1",
-		"version":4,
-		"dns_suffix":"lab.erebrus.internal",
-		"grants":[{"src":"100.96.4.2/32","dst":"100.96.4.5/32","protocol":"tcp","port":11434}],
-		"members":[{"dns_label":"laptop","tunnel_address":"100.96.4.2/32"}],
-		"services":[{"dns_label":"ollama","endpoint":"100.96.4.5:11434"}]
-	}`
-	if res := bridge.HandleCommand(t.Context(), gatewayclient.Command{
-		Action: gatewayclient.ActionSyncNetwork, RequestID: "net", Args: json.RawMessage(good),
-	}); !res.OK || res.Error != "" {
-		t.Fatalf("named snapshot not accepted: %+v", res)
+	if len(policy.decisions) != 1 {
+		t.Fatalf("bad args reached the policy: %v", policy.decisions)
 	}
-	if cfg.WGPostUp != dropUp {
-		t.Fatalf("names changed the DROP: %s", cfg.WGPostUp)
-	}
-	stored, err := st.GetSetting(t.Context(), NetworkGrantAppliedKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if storedHook != stored {
-		t.Fatalf("hook saw %q, stored %q", storedHook, stored)
-	}
-	var names privdns.Snapshot
-	if err := json.Unmarshal([]byte(stored), &names); err != nil {
-		t.Fatal(err)
-	}
-	addr, err := names.Lookup("ollama.lab.erebrus.internal", "100.96.4.2/32")
-	if err != nil || addr != "100.96.4.5" {
-		t.Fatalf("stored names Lookup = %q, %v", addr, err)
-	}
-	var grants networkpolicy.Snapshot
-	if err := json.Unmarshal([]byte(stored), &grants); err != nil {
-		t.Fatal(err)
-	}
-	if grants.Version != 4 || len(grants.Grants) != 1 {
-		t.Fatalf("grants dropped: %+v", grants)
+	if res := (&GatewayBridge{}).HandleCommand(t.Context(), gatewayclient.Command{Action: gatewayclient.ActionSyncAccessMode, Args: json.RawMessage(args)}); res.OK {
+		t.Fatal("bridge without a policy accepted sync_access_mode")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,8 +14,8 @@ import (
 
 	"github.com/NetSepio/erebrus/internal/config"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
-	"github.com/NetSepio/erebrus/internal/netcidr"
 	"github.com/NetSepio/erebrus/internal/node"
+	"github.com/NetSepio/erebrus/internal/peerpolicy"
 	"github.com/NetSepio/erebrus/internal/stealth"
 	"github.com/NetSepio/erebrus/internal/wg"
 	"github.com/gorilla/websocket"
@@ -176,36 +177,56 @@ func TestGatewayKeyPinWinsOverStored(t *testing.T) {
 	}
 }
 
-func TestHelloAckAccessStoredDoesNotOpenForwarding(t *testing.T) {
-	g := &gatewayRuntime{}
-	if got := g.peerForwarding(); got.Reason != "missing" || !netcidr.IsolationEnabled(got, time.Now()) {
-		t.Fatalf("before hello_ack = %+v", got)
+type recordingFirewall struct{ chain map[bool][]string }
+
+func (f *recordingFirewall) ReplaceChain(_ context.Context, ipv6 bool, rules []string) error {
+	if f.chain == nil {
+		f.chain = map[bool][]string{}
 	}
-	g.noteAuthoritativeAccess(t.Context(), gatewayclient.HelloAck{})
-	if got := g.peerForwarding(); got.Reason != "missing" || !netcidr.IsolationEnabled(got, time.Now()) {
-		t.Fatalf("missing object = %+v", got)
-	}
-	g.noteAuthoritativeAccess(t.Context(), gatewayclient.HelloAck{AuthoritativeAccessMode: &gatewayclient.AuthoritativeAccessMode{
-		Mode: "public", Forwarding: "legacy", Reason: "ok", FreshUntil: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
-	}})
-	if !netcidr.IsolationEnabled(g.peerForwarding(), time.Now()) {
-		t.Fatal("public authoritative mode opened forwarding")
-	}
-	fresh := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
-	g.noteAuthoritativeAccess(t.Context(), gatewayclient.HelloAck{AuthoritativeAccessMode: &gatewayclient.AuthoritativeAccessMode{
-		Mode: "private", Forwarding: "legacy", Reason: "ok", FreshUntil: fresh,
-	}})
-	if netcidr.IsolationEnabled(g.peerForwarding(), time.Now()) {
-		t.Fatal("fresh legacy private was not stored")
-	}
-	v4, err := netcidr.ParseIPv4Subnet("100.64.0.1/24")
+	f.chain[ipv6] = append([]string(nil), rules...)
+	return nil
+}
+
+// hello_ack decides member-to-member traffic on the running interface: only
+// a fresh legacy statement for a private node opens it, and a later ack
+// without one closes it again.
+func TestHelloAckAppliesMemberPolicyLive(t *testing.T) {
+	_, v4, err := net.ParseCIDR("100.64.0.0/24")
 	if err != nil {
 		t.Fatal(err)
 	}
-	up, _ := netcidr.DeriveHooks(v4, nil, "eth0")
-	if !strings.Contains(up, "-i %i -o %i -j DROP") {
-		t.Fatalf("stored allow removed the default DROP: %s", up)
+	fw := &recordingFirewall{}
+	st := testStore(t)
+	policy := peerpolicy.New(peerpolicy.Config{V4: v4, Up: func() bool { return true }}, st, fw)
+	g := &gatewayRuntime{policy: policy}
+	chain := func() string { return strings.Join(fw.chain[false], "; ") }
+	fresh := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	ack := func(mode *gatewayclient.AuthoritativeAccessMode) {
+		g.noteAuthoritativeAccess(t.Context(), gatewayclient.HelloAck{AuthoritativeAccessMode: mode})
 	}
+
+	ack(nil) // an older gateway sends no object
+	if chain() != "-j DROP" {
+		t.Fatalf("missing object: %q", chain())
+	}
+	ack(&gatewayclient.AuthoritativeAccessMode{Mode: "public", Forwarding: "legacy", Reason: "ok", FreshUntil: fresh})
+	if chain() != "-j DROP" {
+		t.Fatalf("public node opened: %q", chain())
+	}
+	ack(&gatewayclient.AuthoritativeAccessMode{Mode: "private", Forwarding: "legacy", Reason: "ok", FreshUntil: fresh})
+	if chain() != "-j RETURN" {
+		t.Fatalf("private legacy node not opened: %q", chain())
+	}
+	if stored, err := st.GetSetting(t.Context(), peerpolicy.SettingDecision); err != nil || !strings.Contains(stored, `"forwarding":"legacy"`) {
+		t.Fatalf("statement not stored: %q, %v", stored, err)
+	}
+	ack(&gatewayclient.AuthoritativeAccessMode{Mode: "closed", Forwarding: "deny", Reason: "missing", FreshUntil: fresh})
+	if chain() != "-j DROP" {
+		t.Fatalf("deny did not close: %q", chain())
+	}
+
+	// A runtime without a policy must not panic on an ack.
+	(&gatewayRuntime{}).noteAuthoritativeAccess(t.Context(), gatewayclient.HelloAck{})
 }
 
 func TestGatewayRuntimeNeedsToken(t *testing.T) {

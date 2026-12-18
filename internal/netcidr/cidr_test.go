@@ -73,8 +73,8 @@ func TestSkipIPv4Host(t *testing.T) {
 func TestDeriveHooksInsertsAndDeletesSymmetrically(t *testing.T) {
 	v4, _ := ParseIPv4Subnet("100.64.0.1/24")
 	up, down := DeriveHooks(v4, nil, "ens3")
-	if strings.Contains(up, " -A ") {
-		t.Fatalf("PostUp must not append rules: %s", up)
+	if strings.Contains(up, " -A FORWARD") || strings.Contains(up, " -A POSTROUTING") {
+		t.Fatalf("PostUp must not append to a built-in chain: %s", up)
 	}
 	for _, want := range []string{
 		"iptables -C FORWARD -i %i -s 100.64.0.0/24 -j ACCEPT 2>/dev/null || iptables -I FORWARD -i %i -s 100.64.0.0/24 -j ACCEPT",
@@ -85,11 +85,11 @@ func TestDeriveHooksInsertsAndDeletesSymmetrically(t *testing.T) {
 			t.Fatalf("PostUp lacks %q:\n%s", want, up)
 		}
 	}
-	upRules := strings.Split(up, "; ")
-	downRules := strings.Split(down, "; ")
-	if len(upRules) != len(downRules) {
-		t.Fatalf("PostUp has %d rules, PostDown %d", len(upRules), len(downRules))
-	}
+	// The three NAT and FORWARD rules are deleted in reverse order, after
+	// the member chain has been removed.
+	upRules := strings.Split(up, "; ")[:3]
+	allDown := strings.Split(down, "; ")
+	downRules := allDown[len(allDown)-3:]
 	for i, u := range upRules {
 		inserted := u[strings.Index(u, "|| ")+3:]
 		deleted := strings.TrimSuffix(downRules[len(downRules)-1-i], " 2>/dev/null || true")
@@ -113,8 +113,11 @@ func TestNATRulesWithInterfaceForCheck(t *testing.T) {
 	if strings.Join(nat, " ") != "-t nat -C POSTROUTING -s 100.64.0.0/24 -o eth1 -j MASQUERADE" {
 		t.Fatalf("nat args = %v", nat)
 	}
-	if got := strings.Join(rules[3].WithInterface("wg0").Args("-C"), " "); got != "-C FORWARD -i wg0 -o wg0 -j DROP" {
-		t.Fatalf("drop args = %s", got)
+	if len(rules) != 3 {
+		t.Fatalf("NATRules = %d rules, want 3", len(rules))
+	}
+	if got := strings.Join(PeerChainJump(false, "%i").WithInterface("wg0").Args("-C"), " "); got != "-C FORWARD -i wg0 -o wg0 -j EREBRUS-PEERS" {
+		t.Fatalf("jump args = %s", got)
 	}
 }
 
@@ -161,7 +164,7 @@ func TestMasqueradesSubnet(t *testing.T) {
 	}
 }
 
-func TestSameTunnelDropInsertedLast(t *testing.T) {
+func TestDeriveHooksEndWithClosedMemberChain(t *testing.T) {
 	v4, _ := ParseIPv4Subnet("100.64.0.1/24")
 	v6, _ := ParseIPv6Subnet("fd00:64:64::1/64")
 	up, down := DeriveHooks(v4, v6, "ens3")
@@ -170,17 +173,57 @@ func TestSameTunnelDropInsertedLast(t *testing.T) {
 	if !strings.Contains(up, masq4) || !strings.Contains(up, masq6) {
 		t.Fatalf("masquerade changed:\n%s", up)
 	}
-	if !lastForwardInsertIsDrop(up, "iptables") || !lastForwardInsertIsDrop(up, "ip6tables") {
-		t.Fatalf("DROP is not inserted after the accepts:\n%s", up)
-	}
 	for _, bin := range []string{"iptables", "ip6tables"} {
-		del := bin + " -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true"
-		if !strings.Contains(down, del) {
-			t.Fatalf("PostDown missing %s:\n%s", del, down)
+		assertChainSetup(t, up, bin)
+		for _, want := range []string{
+			bin + " -D FORWARD -i %i -o %i -j EREBRUS-PEERS 2>/dev/null || true",
+			bin + " -F EREBRUS-PEERS 2>/dev/null || true",
+			bin + " -X EREBRUS-PEERS 2>/dev/null || true",
+		} {
+			if !strings.Contains(down, want) {
+				t.Fatalf("PostDown missing %q:\n%s", want, down)
+			}
 		}
 	}
-	if len(NATRules(v4, nil, "%i", "ens3")) != 4 || len(NATRules(v4, v6, "%i", "ens3")) != 8 {
-		t.Fatal("DROP was not appended after each family's accepts and masquerade")
+	// IPv4 only: no ip6tables command at all.
+	up4, down4 := DeriveHooks(v4, nil, "ens3")
+	if strings.Contains(up4, "ip6tables") || strings.Contains(down4, "ip6tables") {
+		t.Fatalf("IPv6 commands without an IPv6 subnet:\n%s\n%s", up4, down4)
+	}
+}
+
+// assertChainSetup checks that, for bin, the chain is created holding only
+// a DROP and that the jump is the last FORWARD insert, at position 1, after
+// being deleted, so nothing inserted earlier can sit above it.
+func assertChainSetup(t *testing.T, up, bin string) {
+	t.Helper()
+	parts := strings.Split(up, "; ")
+	index := func(cmd string) int {
+		for i, p := range parts {
+			if p == cmd {
+				return i
+			}
+		}
+		t.Fatalf("PostUp missing %q:\n%s", cmd, up)
+		return -1
+	}
+	create := index(bin + " -N EREBRUS-PEERS 2>/dev/null || true")
+	flush := index(bin + " -F EREBRUS-PEERS")
+	drop := index(bin + " -A EREBRUS-PEERS -j DROP")
+	del := index(bin + " -D FORWARD -i %i -o %i -j EREBRUS-PEERS 2>/dev/null || true")
+	jump := index(bin + " -I FORWARD 1 -i %i -o %i -j EREBRUS-PEERS")
+	if !(create < flush && flush < drop && drop < del && del < jump) {
+		t.Fatalf("%s chain commands out of order:\n%s", bin, up)
+	}
+	for i, p := range parts {
+		inserted := p
+		if k := strings.Index(p, "|| "); k >= 0 {
+			inserted = p[k+3:]
+		}
+		if i > jump && strings.HasPrefix(inserted, bin+" ") && strings.Contains(inserted, " FORWARD ") &&
+			(strings.Contains(inserted, " -I ") || strings.Contains(inserted, " -A ")) {
+			t.Fatalf("%s rule added to FORWARD after the jump: %s", bin, p)
+		}
 	}
 }
 
@@ -191,12 +234,9 @@ func TestIsolationEnabled(t *testing.T) {
 	if IsolationEnabled(allow, now) {
 		t.Fatal("fresh legacy private must not isolate")
 	}
-	v4, _ := ParseIPv4Subnet("100.64.0.1/24")
-	v6, _ := ParseIPv6Subnet("fd00:64:64::1/64")
 	isolated := []PeerForwarding{
 		{},
 		{Reason: "missing"},
-		{Mode: "", Forwarding: "", Reason: ""},
 		{Mode: "public", Forwarding: "legacy", Reason: "ok", FreshUntil: fresh},
 		{Mode: "closed", Forwarding: "legacy", Reason: "ok", FreshUntil: fresh},
 		{Mode: "private", Forwarding: "deny", Reason: "ok", FreshUntil: fresh},
@@ -211,60 +251,45 @@ func TestIsolationEnabled(t *testing.T) {
 		if !IsolationEnabled(p, now) {
 			t.Fatalf("IsolationEnabled(%+v) = false", p)
 		}
-		up, down := DeriveHooksWith(v4, v6, "ens3", p, now)
-		if !strings.Contains(up, "iptables -I FORWARD -i %i -o %i -j DROP") || !strings.Contains(up, "ip6tables -I FORWARD -i %i -o %i -j DROP") {
-			t.Fatalf("public/empty/missing forwarding opened:\n%+v\n%s", p, up)
-		}
-		if !strings.Contains(down, "-D FORWARD -i %i -o %i -j DROP") {
-			t.Fatalf("PostDown lost DROP for %+v:\n%s", p, down)
-		}
-		if !strings.Contains(up, "iptables -t nat -I POSTROUTING -s 100.64.0.0/24 -o ens3 -j MASQUERADE") {
-			t.Fatalf("masquerade changed for %+v:\n%s", p, up)
-		}
-	}
-	up, down := DeriveHooksWith(v4, v6, "ens3", allow, now)
-	if strings.Contains(up, "-j DROP") || strings.Contains(down, "-j DROP") {
-		t.Fatalf("legacy allow kept DROP:\n%s\n%s", up, down)
-	}
-	if !strings.Contains(up, "iptables -t nat -I POSTROUTING -s 100.64.0.0/24 -o ens3 -j MASQUERADE") ||
-		!strings.Contains(up, "ip6tables -t nat -I POSTROUTING -s fd00:64:64::/64 -o ens3 -j MASQUERADE") {
-		t.Fatalf("masquerade changed when isolation is off:\n%s", up)
 	}
 }
 
-func TestEnsureSameTunnelDropKeepsOperatorCommands(t *testing.T) {
-	const opUp = "iptables -t nat -A POSTROUTING -o eth1 -j MASQUERADE"
-	const opDown = "iptables -t nat -D POSTROUTING -o eth1 -j MASQUERADE"
-	up, down := EnsureSameTunnelDrop(opUp, opDown, true)
-	if !strings.HasSuffix(up, opUp) || strings.Count(up, "MASQUERADE") != 1 {
-		t.Fatalf("operator MASQUERADE rewritten: %s", up)
+// An operator hook that inserts its own FORWARD rule must not end up above
+// the jump: the chain commands come after the operator's commands.
+func TestEnsurePeerChainFollowsOperatorCommands(t *testing.T) {
+	const opUp = "iptables -I FORWARD -i %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth1 -j MASQUERADE;"
+	const opDown = "iptables -D FORWARD -i %i -j ACCEPT; iptables -t nat -D POSTROUTING -o eth1 -j MASQUERADE"
+	up, down := EnsurePeerChain(opUp, opDown, true)
+	del4 := "iptables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true"
+	del6 := "ip6tables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true"
+	if !strings.HasPrefix(up, del4+"; "+del6+"; ") || strings.Count(up, "MASQUERADE") != 1 || strings.Contains(up, ";;") {
+		t.Fatalf("operator PostUp rewritten: %s", up)
 	}
-	if !strings.HasSuffix(down, opDown) {
+	if strings.Index(up, del4) > strings.Index(up, "iptables -I FORWARD -i %i -j ACCEPT") {
+		t.Fatalf("leftover DROP is deleted after the operator rules: %s", up)
+	}
+	if strings.Index(up, "MASQUERADE") > strings.Index(up, "iptables -N EREBRUS-PEERS") {
+		t.Fatalf("operator commands run after the chain: %s", up)
+	}
+	if !strings.HasSuffix(down, "; "+opDown) {
 		t.Fatalf("operator PostDown rewritten: %s", down)
 	}
-	if !strings.Contains(up, "iptables -I FORWARD -i %i -o %i -j DROP") || !strings.Contains(up, "ip6tables -I FORWARD -i %i -o %i -j DROP") {
-		t.Fatalf("DROP missing: %s", up)
-	}
-	againUp, againDown := EnsureSameTunnelDrop(up, down, false)
-	wantUp := "iptables -C FORWARD -i %i -o %i -j DROP 2>/dev/null || iptables -I FORWARD -i %i -o %i -j DROP; " + opUp
-	wantDown := "iptables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true; " + opDown
-	if againUp != wantUp || againDown != wantDown {
-		t.Fatalf("re-ensure:\n up   %s\n down %s", againUp, againDown)
-	}
-}
+	assertChainSetup(t, up, "iptables")
+	assertChainSetup(t, up, "ip6tables")
 
-func lastForwardInsertIsDrop(script, bin string) bool {
-	var inserts []string
-	for _, part := range strings.Split(script, "; ") {
-		inserted := part
-		if i := strings.Index(part, "|| "); i >= 0 {
-			inserted = part[i+3:]
-		}
-		if strings.HasPrefix(inserted, bin+" -I FORWARD") {
-			inserts = append(inserts, inserted)
-		}
+	// Applying it again, now without IPv6, replaces what was added.
+	againUp, againDown := EnsurePeerChain(up, down, false)
+	if strings.Contains(againUp, "ip6tables") || strings.Contains(againDown, "ip6tables") {
+		t.Fatalf("IPv6 commands kept:\n%s\n%s", againUp, againDown)
 	}
-	return len(inserts) > 0 && strings.Contains(inserts[len(inserts)-1], "-i %i -o %i -j DROP")
+	assertChainSetup(t, againUp, "iptables")
+	if strings.Count(againUp, "-I FORWARD 1 ") != 1 || strings.Count(againDown, "-X EREBRUS-PEERS") != 1 {
+		t.Fatalf("chain commands duplicated:\n%s\n%s", againUp, againDown)
+	}
+	thirdUp, thirdDown := EnsurePeerChain(againUp, againDown, false)
+	if thirdUp != againUp || thirdDown != againDown {
+		t.Fatalf("EnsurePeerChain is not stable:\n%s\n%s", thirdUp, thirdDown)
+	}
 }
 
 func TestOverlaps(t *testing.T) {

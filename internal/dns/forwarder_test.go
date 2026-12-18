@@ -1,63 +1,14 @@
 package dns
 
 import (
+	"errors"
 	"net"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/NetSepio/erebrus/internal/privdns"
 	mdns "github.com/miekg/dns"
 )
-
-func labLookup() func(string, string) (string, error) {
-	s := privdns.Snapshot{
-		DNSSuffix: "lab.erebrus.internal",
-		Members: []privdns.Member{{
-			DNSLabel:      "laptop",
-			TunnelAddress: "100.96.4.2/32",
-		}},
-		Services: []privdns.Service{{
-			DNSLabel: "ollama",
-			Endpoint: "100.96.4.5",
-		}},
-	}
-	return s.Lookup
-}
-
-func TestClassifyPrivateLeavesPublicNamesUpstream(t *testing.T) {
-	lookup := labLookup()
-	addr, forward := classifyPrivate(nil, "example.com.", "100.96.4.2/32")
-	if !forward || addr != "" {
-		t.Fatalf("nil lookup = %q forward=%v", addr, forward)
-	}
-	addr, forward = classifyPrivate(lookup, "example.com.", "100.96.4.2/32")
-	if !forward || addr != "" {
-		t.Fatalf("public name = %q forward=%v", addr, forward)
-	}
-	addr, forward = classifyPrivate(lookup, "ollama.lab.erebrus.internal.", "100.96.4.2:5353")
-	if forward || addr != "100.96.4.5" {
-		t.Fatalf("hit = %q forward=%v", addr, forward)
-	}
-	addr, forward = classifyPrivate(lookup, "ollama.lab.erebrus.internal.", "100.96.4.9/32")
-	if forward || addr != "" {
-		t.Fatalf("non-member = %q forward=%v", addr, forward)
-	}
-	addr, forward = classifyPrivate(lookup, "printer.local.", "100.96.4.2/32")
-	if forward || addr != "" {
-		t.Fatalf(".local = %q forward=%v", addr, forward)
-	}
-
-	loop := privdns.Snapshot{
-		DNSSuffix: "lab.erebrus.internal",
-		Members:   []privdns.Member{{DNSLabel: "laptop", TunnelAddress: "100.96.4.2/32"}},
-		Services:  []privdns.Service{{DNSLabel: "ollama", Endpoint: "127.0.0.1"}},
-	}
-	addr, forward = classifyPrivate(loop.Lookup, "ollama.lab.erebrus.internal.", "100.96.4.2/32")
-	if forward || addr == "127.0.0.1" || addr == "::1" || addr != "" {
-		t.Fatalf("loopback = %q forward=%v", addr, forward)
-	}
-}
 
 type captureDNS struct {
 	msg    *mdns.Msg
@@ -76,131 +27,117 @@ func (c *captureDNS) TsigStatus() error           { return nil }
 func (c *captureDNS) TsigTimersOnly(bool)         {}
 func (c *captureDNS) Hijack()                     {}
 
-func TestAnswerPrivateDoesNotExchangePublicNames(t *testing.T) {
-	f := &Forwarder{cfg: ForwarderConfig{Private: labLookup()}}
-	w := &captureDNS{remote: &net.UDPAddr{IP: net.ParseIP("100.96.4.2"), Port: 5353}}
-	pub := new(mdns.Msg)
-	pub.SetQuestion("example.com.", mdns.TypeA)
-	if f.answerPrivate(w, pub) {
-		t.Fatal("public name was answered locally")
-	}
+const (
+	laptop   = "100.96.4.2"
+	stranger = "100.96.4.9"
+	ollama   = "100.96.4.5"
+)
 
+func labNames() *PrivateNames {
+	t := privdns.Table{}
+	t.Add("ollama.lab.erebrus.internal", net.ParseIP(ollama), []net.IP{net.ParseIP(ollama), net.ParseIP(laptop)})
+	p := &PrivateNames{}
+	p.Set(t)
+	return p
+}
+
+func ask(p *PrivateNames, from, name string, qtype uint16) (*mdns.Msg, bool) {
+	w := &captureDNS{remote: &net.UDPAddr{IP: net.ParseIP(from), Port: 5353}}
+	q := new(mdns.Msg)
+	q.SetQuestion(name, qtype)
+	handled := p.Answer(w, q)
+	return w.msg, handled
+}
+
+func TestPrivateNamesAnswerGrantedMember(t *testing.T) {
+	msg, handled := ask(labNames(), laptop, "ollama.lab.erebrus.internal.", mdns.TypeA)
+	if !handled || msg == nil || msg.Rcode != mdns.RcodeSuccess || len(msg.Answer) != 1 {
+		t.Fatalf("reply = %+v, handled = %v", msg, handled)
+	}
+	a, ok := msg.Answer[0].(*mdns.A)
+	if !ok || !a.A.Equal(net.ParseIP(ollama)) {
+		t.Fatalf("answer = %#v", msg.Answer[0])
+	}
+}
+
+// AAAA and HTTPS for a name that has only an IPv4 address must be an empty
+// NOERROR reply. SERVFAIL here makes clients retry and stall.
+func TestPrivateNamesOtherTypesAreNoData(t *testing.T) {
+	for _, qtype := range []uint16{mdns.TypeAAAA, mdns.TypeHTTPS, mdns.TypeTXT} {
+		msg, handled := ask(labNames(), laptop, "ollama.lab.erebrus.internal.", qtype)
+		if !handled || msg == nil || msg.Rcode != mdns.RcodeSuccess || len(msg.Answer) != 0 {
+			t.Errorf("type %d: reply = %+v, handled = %v", qtype, msg, handled)
+		}
+	}
+}
+
+// A member without a grant and a name that does not exist get the same
+// reply, and neither query is handed to the upstream.
+func TestPrivateNamesHideAndNeverForwardTheZone(t *testing.T) {
+	cases := []struct{ from, name string }{
+		{stranger, "ollama.lab.erebrus.internal."},
+		{laptop, "missing.lab.erebrus.internal."},
+		{laptop, "ollama.other.erebrus.internal."},
+		{laptop, "erebrus.internal."},
+	}
+	for _, c := range cases {
+		msg, handled := ask(labNames(), c.from, c.name, mdns.TypeA)
+		if !handled || msg == nil || msg.Rcode != mdns.RcodeNameError || len(msg.Answer) != 0 {
+			t.Errorf("%s from %s: reply = %+v, handled = %v", c.name, c.from, msg, handled)
+		}
+	}
+	// With no networks at all the zone is still answered here.
+	if msg, handled := ask(&PrivateNames{}, laptop, "ollama.lab.erebrus.internal.", mdns.TypeA); !handled || msg.Rcode != mdns.RcodeNameError {
+		t.Fatalf("empty table: reply = %+v, handled = %v", msg, handled)
+	}
+}
+
+func TestPrivateNamesRefuseAMixedQuery(t *testing.T) {
+	w := &captureDNS{remote: &net.UDPAddr{IP: net.ParseIP(laptop), Port: 5353}}
 	q := new(mdns.Msg)
 	q.SetQuestion("ollama.lab.erebrus.internal.", mdns.TypeA)
-	if !f.answerPrivate(w, q) || w.msg == nil || len(w.msg.Answer) != 1 {
-		t.Fatalf("hit was not answered: %+v", w.msg)
-	}
-	a, ok := w.msg.Answer[0].(*mdns.A)
-	if !ok || !a.A.Equal(net.ParseIP("100.96.4.5")) {
-		t.Fatalf("answer = %#v", w.msg.Answer[0])
-	}
-
-	unset := &Forwarder{}
-	if unset.answerPrivate(w, q) {
-		t.Fatal("nil projection answered a query")
-	}
-
-	loop := privdns.Snapshot{
-		DNSSuffix: "lab.erebrus.internal",
-		Members:   []privdns.Member{{DNSLabel: "laptop", TunnelAddress: "100.96.4.2/32"}},
-		Services:  []privdns.Service{{DNSLabel: "ollama", Endpoint: "::1"}},
-	}
-	f.cfg.Private = loop.Lookup
-	w.msg = nil
-	if !f.answerPrivate(w, q) || w.msg == nil {
-		t.Fatal("loopback query was left to the upstream exchange")
-	}
-	raw := w.msg.String()
-	if strings.Contains(raw, "127.0.0.1") || strings.Contains(raw, "::1") {
-		t.Fatalf("loopback answer leaked: %s", raw)
+	q.Question = append(q.Question, mdns.Question{Name: "example.com.", Qtype: mdns.TypeA, Qclass: mdns.ClassINET})
+	if !labNames().Answer(w, q) || w.msg == nil || w.msg.Rcode != mdns.RcodeRefused {
+		t.Fatalf("mixed query reply = %+v", w.msg)
 	}
 }
 
-const storedNames = `{
-	"network_id": "net-1",
-	"version": 4,
-	"dns_suffix": "lab.erebrus.internal",
-	"grants": [{"src": "100.96.4.2/32", "dst": "100.96.4.5/32", "protocol": "tcp", "port": 11434}],
-	"members": [{"dns_label": "laptop", "tunnel_address": "100.96.4.2/32"}],
-	"services": [{"dns_label": "ollama", "endpoint": "100.96.4.5:11434"}]
-}`
-
-func TestPrivateFromSnapshotNilWithoutStore(t *testing.T) {
-	if PrivateFromSnapshot("") != nil || PrivateFromSnapshot("  \n") != nil || PrivateFromSnapshot("{") != nil {
-		t.Fatal("missing or unreadable snapshot set a private hook")
-	}
-	f := NewForwarder(ForwarderConfig{Upstream: "203.0.113.1:53"})
-	if f.cfg.Private != nil {
-		t.Fatal("forwarder constructed with a private hook")
-	}
-	called := false
-	f.upstreamExchange = func(m *mdns.Msg, address string) (*mdns.Msg, time.Duration, error) {
-		called = true
-		if address != "203.0.113.1:53" || len(m.Question) != 1 || m.Question[0].Name != "example.com." {
-			t.Fatalf("upstream %s for %v", address, m.Question)
-		}
-		resp := new(mdns.Msg)
-		resp.SetReply(m)
-		resp.Answer = append(resp.Answer, &mdns.A{
-			Hdr: mdns.RR_Header{Name: m.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 30},
-			A:   net.ParseIP("203.0.113.5").To4(),
-		})
-		return resp, 0, nil
-	}
-	w := &captureDNS{remote: &net.UDPAddr{IP: net.ParseIP("100.96.4.2"), Port: 5353}}
-	q := new(mdns.Msg)
-	q.SetQuestion("example.com.", mdns.TypeA)
-	f.handle(w, q)
-	if !called || w.msg == nil || len(w.msg.Answer) != 1 {
-		t.Fatalf("public query did not use upstream: called=%v msg=%v", called, w.msg)
-	}
-	a, ok := w.msg.Answer[0].(*mdns.A)
-	if !ok || !a.A.Equal(net.ParseIP("203.0.113.5")) {
-		t.Fatalf("public answer = %#v", w.msg.Answer)
+func TestPrivateNamesAnswerMalformedZoneNames(t *testing.T) {
+	msg, handled := ask(labNames(), laptop, "vpn..lab.erebrus.internal.", mdns.TypeA)
+	if !handled || msg == nil || msg.Rcode != mdns.RcodeNameError {
+		t.Fatalf("malformed zone name reply = %+v, handled = %v", msg, handled)
 	}
 }
 
-func TestForwarderAnswersStoredSnapshotWithoutUpstream(t *testing.T) {
-	hook := PrivateFromSnapshot(storedNames)
-	if hook == nil {
-		t.Fatal("stored snapshot left the hook nil")
-	}
-	f := NewForwarder(ForwarderConfig{Upstream: "203.0.113.1:53", Private: hook})
-	f.upstreamExchange = func(m *mdns.Msg, address string) (*mdns.Msg, time.Duration, error) {
-		name := ""
-		if len(m.Question) == 1 {
-			name = m.Question[0].Name
+func TestPrivateNamesLeavePublicNamesToTheUpstream(t *testing.T) {
+	for _, name := range []string{"example.com.", "www.localbitcoins.com.", "printer.local.", "erebrus.internal.example.com."} {
+		if msg, handled := ask(labNames(), laptop, name, mdns.TypeA); handled || msg != nil {
+			t.Errorf("%s was answered locally: %+v", name, msg)
 		}
-		t.Fatalf("upstream %s called for %q", address, name)
-		return nil, 0, nil
 	}
-	ask := func(name, ip string) *captureDNS {
-		t.Helper()
-		w := &captureDNS{remote: &net.UDPAddr{IP: net.ParseIP(ip), Port: 5353}}
+	var none *PrivateNames
+	if _, handled := ask(none, laptop, "example.com.", mdns.TypeA); handled {
+		t.Fatal("nil PrivateNames answered a query")
+	}
+}
+
+func TestForwarderOnlyExchangesPublicNames(t *testing.T) {
+	var sent []string
+	f := NewForwarder(ForwarderConfig{ListenAddr: "127.0.0.1:0", Upstream: "192.0.2.53", Private: labNames()})
+	f.upstreamExchange = func(m *mdns.Msg, addr string) (*mdns.Msg, time.Duration, error) {
+		sent = append(sent, m.Question[0].Name+"@"+addr)
+		return nil, 0, errors.New("no upstream in tests")
+	}
+	for _, name := range []string{"ollama.lab.erebrus.internal.", "missing.lab.erebrus.internal.", "vpn..lab.erebrus.internal.", "www.localbitcoins.com."} {
+		w := &captureDNS{remote: &net.UDPAddr{IP: net.ParseIP(laptop), Port: 5353}}
 		q := new(mdns.Msg)
 		q.SetQuestion(name, mdns.TypeA)
 		f.handle(w, q)
-		return w
-	}
-	hit := ask("ollama.lab.erebrus.internal.", "100.96.4.2")
-	if hit.msg == nil || len(hit.msg.Answer) != 1 {
-		t.Fatalf("hit was not answered: %+v", hit.msg)
-	}
-	a, ok := hit.msg.Answer[0].(*mdns.A)
-	if !ok || !a.A.Equal(net.ParseIP("100.96.4.5")) {
-		t.Fatalf("hit answer = %#v", hit.msg.Answer)
-	}
-	for _, tc := range []struct{ name, ip string }{
-		{"ollama.lab.erebrus.internal.", "100.96.4.9"},
-		{"printer.local.", "100.96.4.2"},
-	} {
-		got := ask(tc.name, tc.ip)
-		if got.msg == nil {
-			t.Fatalf("%s from %s produced no local answer", tc.name, tc.ip)
+		if w.msg == nil {
+			t.Fatalf("%s got no reply", name)
 		}
-		raw := got.msg.String()
-		if strings.Contains(raw, "100.96.4.5") || len(got.msg.Answer) != 0 {
-			t.Fatalf("%s from %s was answered or sent upstream: %s", tc.name, tc.ip, raw)
-		}
+	}
+	if len(sent) != 1 || sent[0] != "www.localbitcoins.com.@192.0.2.53:53" {
+		t.Fatalf("upstream exchanges = %v", sent)
 	}
 }

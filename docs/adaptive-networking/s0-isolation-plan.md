@@ -1,5 +1,8 @@
 # S0 isolation plan
 
+> This is the plan written before the code. What the node does now is in
+> [s0-isolation.md](s0-isolation.md); where the two differ, that file is right.
+
 No code in this change. Implementation waits for the gateway access-mode contract and for section 16 approval. Do not patch `NATRules`, wg-quick hooks, or tests that change product behavior before that.
 
 The behavior below is what the current tree does. Placement is where a future default-deny rule has to sit relative to that path.

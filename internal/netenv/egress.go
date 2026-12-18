@@ -170,12 +170,14 @@ func (c *Checker) evaluate(ctx context.Context) EgressResult {
 		if c.cfg.WGIPv6Subnet != "" {
 			v6, _ = netcidr.ParseIPv6Subnet(c.cfg.WGIPv6Subnet)
 		}
-		for _, r := range netcidr.NATRules(v4, v6, c.cfg.WGInterface, c.cfg.WGNATIface) {
-			// A fresh legacy decision re-derives PostUp without the same-tunnel
-			// DROP. Do not require a rule the script no longer installs.
-			if !ruleInDerivedHooks(c.cfg.WGPostUp, c.cfg.WGInterface, r) {
-				continue
-			}
+		// The jump to the member chain is checked too: without it members
+		// of this node could reach each other unfiltered.
+		rules := netcidr.NATRules(v4, v6, c.cfg.WGInterface, c.cfg.WGNATIface)
+		rules = append(rules, netcidr.PeerChainJump(false, c.cfg.WGInterface))
+		if v6 != nil {
+			rules = append(rules, netcidr.PeerChainJump(true, c.cfg.WGInterface))
+		}
+		for _, r := range rules {
 			ok, err := c.sys.RuleExists(r)
 			if err != nil {
 				return EgressResult{Detail: "cannot check firewall rules: " + err.Error()}
@@ -204,14 +206,4 @@ func (c *Checker) evaluate(ctx context.Context) EgressResult {
 		}
 	}
 	return EgressResult{Detail: fmt.Sprintf("no connection from the tunnel address %s reaches the internet (%s)", src, strings.Join(errs, "; "))}
-}
-
-// ruleInDerivedHooks reports whether the derived PostUp still installs r.
-// %i in the script is the WireGuard interface name.
-func ruleInDerivedHooks(postUp, wgIface string, r netcidr.Rule) bool {
-	script := postUp
-	if wgIface != "" {
-		script = strings.ReplaceAll(script, "%i", wgIface)
-	}
-	return strings.Contains(script, strings.Join(r.Args("-I"), " "))
 }

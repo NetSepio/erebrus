@@ -447,13 +447,14 @@ func loadIPv6Subnet() string {
 
 // DeriveWGHooks fills WG_POST_UP and WG_POST_DOWN from the tunnel subnets and
 // the uplink when no custom PostUp is set. A custom PostUp that is not the
-// legacy template keeps the operator's commands, with a same-tunnel DROP in
-// front. The legacy template is left unchanged so netenv can replace it.
+// legacy template keeps the operator's commands, with the same-tunnel chain
+// added after them. The legacy template is left unchanged so netenv can
+// replace it.
 // This does not read EREBRUS_ACCESS.
 func (c *Config) DeriveWGHooks() {
 	if strings.TrimSpace(c.WGPostUp) != "" {
 		if !netcidr.IsLegacyPostUp(c.WGPostUp) {
-			c.WGPostUp, c.WGPostDown = netcidr.EnsureSameTunnelDrop(c.WGPostUp, c.WGPostDown, c.WGIPv6Subnet != "")
+			c.WGPostUp, c.WGPostDown = netcidr.EnsurePeerChain(c.WGPostUp, c.WGPostDown, c.WGIPv6Subnet != "")
 		}
 		return
 	}

@@ -12,8 +12,8 @@ import (
 
 	"github.com/NetSepio/erebrus/internal/config"
 	"github.com/NetSepio/erebrus/internal/gatewayclient"
-	"github.com/NetSepio/erebrus/internal/netcidr"
 	"github.com/NetSepio/erebrus/internal/node"
+	"github.com/NetSepio/erebrus/internal/peerpolicy"
 	"github.com/NetSepio/erebrus/internal/store"
 )
 
@@ -45,10 +45,9 @@ type gatewayRuntime struct {
 	mu         sync.RWMutex
 	client     *gatewayclient.Client
 	probe      *probeStatus
-	// peerForward is the last hello_ack decision. A running interface is not
-	// changed here. The decision is stored and applied the next time the
-	// tunnel starts.
-	peerForward atomic.Value // netcidr.PeerForwarding
+	// policy applies the gateway's same-tunnel statement to the running
+	// interface. Nil leaves members isolated.
+	policy *peerpolicy.Manager
 }
 
 // probeStatus is the last traffic-probe result shown under probe in
@@ -236,23 +235,16 @@ func (g *gatewayRuntime) refreshToken(ctx context.Context) (string, error) {
 	return tok, nil
 }
 
-// noteAuthoritativeAccess stores the gateway decision in memory and in
-// node_settings. It does not change PostUp or remove the same-tunnel DROP
-// on a running interface.
+// noteAuthoritativeAccess hands the gateway's same-tunnel statement to the
+// policy, which stores it and applies it to the running interface. A
+// hello_ack without the object, as an older gateway sends, isolates members.
 func (g *gatewayRuntime) noteAuthoritativeAccess(ctx context.Context, ack gatewayclient.HelloAck) {
-	p := ack.PeerForwarding()
-	g.peerForward.Store(p)
-	g.persistPeerForwarding(ctx, p)
-}
-
-// peerForwarding returns the stored decision. No hello_ack yet is missing,
-// which denies same-tunnel forwarding.
-func (g *gatewayRuntime) peerForwarding() netcidr.PeerForwarding {
-	v, ok := g.peerForward.Load().(netcidr.PeerForwarding)
-	if !ok {
-		return netcidr.PeerForwarding{Reason: "missing"}
+	if g.policy == nil {
+		return
 	}
-	return v
+	if err := g.policy.SetDecision(ctx, ack.PeerForwarding()); err != nil {
+		slog.Warn("apply the gateway's member policy failed; the previous rules stay in place", "err", err)
+	}
 }
 
 // checkObservedIP compares the address the gateway saw (I4) with the one the

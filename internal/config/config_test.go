@@ -203,14 +203,17 @@ func TestLoadKeepsExplicitPostUp(t *testing.T) {
 	t.Setenv("WG_IPv6_SUBNET", "")
 	t.Setenv("EREBRUS_ACCESS", "public")
 	c := Load()
-	wantUp := "iptables -C FORWARD -i %i -o %i -j DROP 2>/dev/null || iptables -I FORWARD -i %i -o %i -j DROP; " +
-		"ip6tables -C FORWARD -i %i -o %i -j DROP 2>/dev/null || ip6tables -I FORWARD -i %i -o %i -j DROP; " + opUp
-	wantDown := "ip6tables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true; " +
-		"iptables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true; " + opDown
-	if c.WGPostUp != wantUp {
+	// A leftover same-tunnel DROP is deleted first. The operator's command
+	// stays, and the member chain is set up after it for both families.
+	del4 := "iptables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true"
+	del6 := "ip6tables -D FORWARD -i %i -o %i -j DROP 2>/dev/null || true"
+	if !strings.HasPrefix(c.WGPostUp, del4+"; "+del6+"; "+opUp+"; ") ||
+		!strings.Contains(c.WGPostUp, "; iptables -I FORWARD 1 -i %i -o %i -j EREBRUS-PEERS") ||
+		!strings.HasSuffix(c.WGPostUp, "; ip6tables -I FORWARD 1 -i %i -o %i -j EREBRUS-PEERS") {
 		t.Fatalf("explicit PostUp overwritten: %s", c.WGPostUp)
 	}
-	if c.WGPostDown != wantDown {
+	if !strings.HasSuffix(c.WGPostDown, "; "+opDown) ||
+		!strings.Contains(c.WGPostDown, "iptables -X EREBRUS-PEERS") || !strings.Contains(c.WGPostDown, "ip6tables -X EREBRUS-PEERS") {
 		t.Fatalf("explicit PostDown overwritten: %s", c.WGPostDown)
 	}
 	if c.WGHooksDerived() || strings.Count(c.WGPostUp, "MASQUERADE") != 1 {

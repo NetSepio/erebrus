@@ -65,8 +65,9 @@ type Client struct {
 	onReconnect      func()
 	onHelloAck       func(HelloAck)
 	onProbeResult    func(ProbeResult)
-	// peerForward is the last authoritative_access_mode. It is not applied
-	// to wg-quick hooks; a missing value denies same-tunnel forwarding.
+	// peerForward is the last authoritative_access_mode, kept for callers
+	// of PeerForwarding. The hello_ack handler is what applies it; a
+	// missing value denies same-tunnel forwarding.
 	peerForward    netcidr.PeerForwarding
 	peerForwardSet bool
 	refreshToken   func(context.Context) (string, error)

@@ -1,141 +1,93 @@
 package privdns
 
 import (
-	"encoding/json"
 	"errors"
+	"net"
 	"testing"
 )
 
-func labSnapshot() Snapshot {
-	return Snapshot{
-		NetworkID: "net-1",
-		DNSSuffix: "lab.erebrus.internal",
-		Version:   4,
-		Members: []Member{{
-			DNSLabel:      "laptop",
-			DNSName:       "laptop.lab.erebrus.internal",
-			TunnelAddress: "100.96.4.2/32",
-		}},
-		Services: []Service{{
-			DNSLabel: "ollama",
-			DNSName:  "ollama.lab.erebrus.internal",
-			Endpoint: "100.96.4.5",
-		}},
+func ip(s string) net.IP { return net.ParseIP(s) }
+
+func table(t *testing.T) Table {
+	t.Helper()
+	tb := Table{}
+	if !tb.Add("Printer.Lab.erebrus.internal.", ip("10.0.0.5"), []net.IP{ip("10.0.0.5"), ip("10.0.0.7")}) {
+		t.Fatal("record was not stored")
+	}
+	return tb
+}
+
+func TestLookupAnswersAllowedRequester(t *testing.T) {
+	tb := table(t)
+	for _, requester := range []string{"10.0.0.7", "10.0.0.7:53124", "10.0.0.5:9"} {
+		got, err := tb.Lookup("printer.lab.erebrus.internal.", requester)
+		if err != nil || !got.Equal(ip("10.0.0.5")) {
+			t.Fatalf("Lookup from %s = %v, %v", requester, got, err)
+		}
+	}
+	if got, err := tb.Lookup("PRINTER.lab.EREBRUS.internal", "10.0.0.7"); err != nil || !got.Equal(ip("10.0.0.5")) {
+		t.Fatalf("case-insensitive Lookup = %v, %v", got, err)
 	}
 }
 
-func TestLookupHit(t *testing.T) {
-	s := labSnapshot()
+// A miss and a requester without access get the same error, so a name
+// cannot be probed for existence.
+func TestLookupHidesNamesFromOthers(t *testing.T) {
+	tb := table(t)
+	cases := []struct{ name, requester string }{
+		{"printer.lab.erebrus.internal", "10.0.0.9"},
+		{"printer.lab.erebrus.internal", ""},
+		{"printer.lab.erebrus.internal", "not-an-address"},
+		{"nothing.lab.erebrus.internal", "10.0.0.7"},
+		{"lab.erebrus.internal", "10.0.0.7"},
+		{"erebrus.internal", "10.0.0.7"},
+		{"a.b.c.erebrus.internal", "10.0.0.7"},
+	}
+	for _, c := range cases {
+		if _, err := tb.Lookup(c.name, c.requester); !errors.Is(err, ErrNoName) {
+			t.Errorf("Lookup(%q, %q) err = %v, want ErrNoName", c.name, c.requester, err)
+		}
+	}
+}
+
+// Public names are never claimed, including ones that only contain ".local"
+// or the zone as a substring.
+func TestLookupLeavesPublicNamesAlone(t *testing.T) {
+	tb := table(t)
 	for _, name := range []string{
-		"ollama.lab.erebrus.internal",
-		"Ollama.Lab.Erebrus.Internal.",
+		"example.com", "www.localbitcoins.com", "api.localhost.run", "printer.local",
+		"erebrus.internal.example.com", "noterebrus.internal", "internal", "", "a..b",
 	} {
-		addr, err := s.Lookup(name, "100.96.4.2/32")
-		if err != nil || addr != "100.96.4.5" {
-			t.Fatalf("Lookup(%q) = %q, %v", name, addr, err)
+		if _, err := tb.Lookup(name, "10.0.0.7"); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Lookup(%q) err = %v, want ErrNotFound", name, err)
 		}
 	}
-	addr, err := s.Lookup("laptop.lab.erebrus.internal", "100.96.4.2")
-	if err != nil || addr != "100.96.4.2" {
-		t.Fatalf("member Lookup = %q, %v", addr, err)
-	}
-
-	byLabel := s
-	byLabel.DNSSuffix = ""
-	byLabel.DNSLabel = "lab"
-	addr, err = byLabel.Lookup("ollama.lab.erebrus.internal", "100.96.4.2/32")
-	if err != nil || addr != "100.96.4.5" {
-		t.Fatalf("label-only Lookup = %q, %v", addr, err)
+	// A broken name inside the zone is still the zone. Forwarding it would
+	// publish the name.
+	if _, err := tb.Lookup("vpn..lab.erebrus.internal", "10.0.0.7"); !errors.Is(err, ErrNoName) {
+		t.Fatalf("malformed in-zone name err = %v, want ErrNoName", err)
 	}
 }
 
-func TestLookupMiss(t *testing.T) {
-	s := labSnapshot()
-	for _, name := range []string{
-		"example.com",
-		"example.com.",
-		"missing.lab.erebrus.internal",
-		"ollama.other.erebrus.internal",
-		"extra.ollama.lab.erebrus.internal",
-		"lab.erebrus.internal",
+func TestAddRefusesUnsafeRecords(t *testing.T) {
+	tb := Table{}
+	allowed := []net.IP{ip("10.0.0.7")}
+	for name, addr := range map[string]net.IP{
+		"a.lab.erebrus.internal":  ip("127.0.0.1"),
+		"b.lab.erebrus.internal":  ip("::1"),
+		"c.lab.erebrus.internal":  ip("0.0.0.0"),
+		"d.lab.erebrus.internal":  nil,
+		"erebrus.internal":        ip("10.0.0.5"),
+		"printer.lab.example.com": ip("10.0.0.5"),
 	} {
-		addr, err := s.Lookup(name, "100.96.4.2/32")
-		if addr != "" || !errors.Is(err, ErrNotFound) {
-			t.Fatalf("Lookup(%q) = %q, %v; want not found and no address", name, addr, err)
+		if tb.Add(name, addr, allowed) {
+			t.Errorf("Add(%q, %v) stored the record", name, addr)
 		}
 	}
-	addr, err := s.Lookup("example.com", "203.0.113.9/32")
-	if addr != "" || !errors.Is(err, ErrNotFound) {
-		t.Fatalf("public name for a non-member = %q, %v", addr, err)
+	if !tb.Add("e.lab.erebrus.internal", ip("10.0.0.5"), allowed) {
+		t.Fatal("valid record refused")
 	}
-	localNet := Snapshot{DNSSuffix: "foo.local", Members: s.Members}
-	addr, err = localNet.Lookup("example.com", "100.96.4.2/32")
-	if addr != "" || !errors.Is(err, ErrNotFound) {
-		t.Fatalf(".local snapshot captured a public name: %q, %v", addr, err)
-	}
-}
-
-func TestLookupNonMember(t *testing.T) {
-	addr, err := labSnapshot().Lookup("ollama.lab.erebrus.internal", "100.96.4.9/32")
-	if addr != "" || !errors.Is(err, ErrNotMember) {
-		t.Fatalf("non-member = %q, %v", addr, err)
-	}
-	addr, err = labSnapshot().Lookup("laptop.lab.erebrus.internal", "")
-	if addr != "" || !errors.Is(err, ErrNotMember) {
-		t.Fatalf("empty requester = %q, %v", addr, err)
-	}
-}
-
-func TestLookupLoopback(t *testing.T) {
-	for _, endpoint := range []string{"127.0.0.1", "127.0.0.1:11434", "::1", "[::1]:80", "127.0.0.1/32", "::1/128"} {
-		s := labSnapshot()
-		s.Services[0].Endpoint = endpoint
-		addr, err := s.Lookup("ollama.lab.erebrus.internal", "100.96.4.2/32")
-		if addr != "" || !errors.Is(err, ErrLoopback) {
-			t.Fatalf("endpoint %q = %q, %v", endpoint, addr, err)
-		}
-		if addr == "127.0.0.1" || addr == "::1" {
-			t.Fatalf("loopback address returned for %q", endpoint)
-		}
-	}
-	s := labSnapshot()
-	s.Members[0].TunnelAddress = "127.0.0.1/32"
-	s.Members[0].Address = ""
-	addr, err := s.Lookup("laptop.lab.erebrus.internal", "127.0.0.1/32")
-	if addr != "" || !errors.Is(err, ErrLoopback) {
-		t.Fatalf("member loopback = %q, %v", addr, err)
-	}
-}
-
-func TestLookupRejectsLocal(t *testing.T) {
-	s := labSnapshot()
-	for _, name := range []string{"printer.local", "printer.local.", "foo.LOCAL", "local"} {
-		addr, err := s.Lookup(name, "100.96.4.2/32")
-		if addr != "" || !errors.Is(err, ErrLocal) {
-			t.Fatalf("Lookup(%q) = %q, %v", name, addr, err)
-		}
-	}
-	s.Services[0].Endpoint = "printer.local"
-	addr, err := s.Lookup("ollama.lab.erebrus.internal", "100.96.4.2/32")
-	if addr != "" || !errors.Is(err, ErrLocal) {
-		t.Fatalf("local endpoint = %q, %v", addr, err)
-	}
-}
-
-func TestLookupReadsSyncSnapshot(t *testing.T) {
-	const raw = `{
-		"network_id": "net-1",
-		"version": 4,
-		"dns_suffix": "lab.erebrus.internal",
-		"members": [{"dns_label": "laptop", "tunnel_address": "100.96.4.2/32"}],
-		"services": [{"dns_label": "ollama", "endpoint": "100.96.4.5:11434"}]
-	}`
-	var s Snapshot
-	if err := json.Unmarshal([]byte(raw), &s); err != nil {
-		t.Fatal(err)
-	}
-	addr, err := s.Lookup("ollama.lab.erebrus.internal", "100.96.4.2/32")
-	if err != nil || addr != "100.96.4.5" {
-		t.Fatalf("sync snapshot Lookup = %q, %v", addr, err)
+	if tb.Add("e.lab.erebrus.internal", ip("10.0.0.6"), allowed) {
+		t.Fatal("a second record replaced the first")
 	}
 }
