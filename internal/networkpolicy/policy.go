@@ -146,13 +146,6 @@ func joinCommands(parts []string) string {
 	return strings.Join(parts, "; ")
 }
 
-// MeshAdmissionEnabled reports whether direct or relay mesh is admitted.
-// Direct and relay mesh are not enabled on this engine. S6B governance
-// cannot turn the flag on from a node config or a client hello.
-func MeshAdmissionEnabled() bool {
-	return false
-}
-
 func isSameTunnelDropInsert(cmd string) bool {
 	inserted := cmd
 	if i := strings.Index(cmd, "|| "); i >= 0 {
